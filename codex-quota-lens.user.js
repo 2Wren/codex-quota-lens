@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.6
+// @version      1.7
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
 // @author       Wren, Claude
 // @match        https://chatgpt.com/*
@@ -21,7 +21,7 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.6";
+  const VERSION = "1.7";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
@@ -313,9 +313,9 @@
     return [];
   };
 
-  const modelCredits = (row) => sum(asArray(row?.models), (m) => Math.max(0, n(m?.credits)));
+  const modelCredits = (models) => sum(asArray(models), (m) => Math.max(0, n(m?.credits)));
   const surfaceCredits = (row) => sum(Object.values(row?.product_surface_usage_values || {}), (v) => Math.max(0, n(v)));
-  const dayWeight = (row) => firstPositive(modelCredits(row), surfaceCredits(row));
+  const dayWeight = (row, models = row?.models) => firstPositive(modelCredits(models), surfaceCredits(row));
 
   const makeDay = (key, weight, parts, total, models, flags = {}) => {
     let usd = 0;
@@ -343,23 +343,99 @@
     };
   };
 
+  // 官网 2026-11-19 起把 gpt-6.2-astra 记在限额历史里，但每日明细仍记成 gpt-6-astra；
+  // 同一周期里可能先后用过两个版本，按当天的 5 小时窗口（未结算时按近期趋势）逐天修正
+  const MODEL_ALIASES = [["gpt-6-astra", "gpt-6.2-astra"]];
+
+  const modelAliasShare = (ts, oldName, newName, history) => {
+    const periods = history?.periods || [];
+    const has = (p, name) => asArray(p.breakdowns?.model).some((r) => modelName(r.key) === name && r.ratio > EPS);
+    if (!periods.some((p) => has(p, newName))) return 0;
+
+    const u = usageIn(history, ts, ts + DAY_MS);
+    const old5h = u.models.get(oldName) || 0;
+    const new5h = u.models.get(newName) || 0;
+    if (old5h > EPS || new5h > EPS) return new5h / (old5h + new5h);
+
+    const covering = periods.filter(
+      (p) => p.minutes >= 1440 && p.start < ts + DAY_MS && (Number.isFinite(p.cutAt) ? p.cutAt : p.end) > ts,
+    );
+    const oldW = covering.some((p) => has(p, oldName));
+    const newW = covering.some((p) => has(p, newName));
+    if (newW && !oldW) return 1;
+    if (oldW && !newW) return 0;
+
+    const asOf = history?.asOf;
+    if (!Number.isFinite(asOf) || ts + DAY_MS <= asOf) return 0;
+    const latest = (name) => {
+      const short = periods.filter((p) => p.minutes > 0 && p.minutes < 1440 && has(p, name));
+      const pool = short.length ? short : periods.filter((p) => has(p, name));
+      return pool.length ? Math.max(...pool.map((p) => p.start)) : -Infinity;
+    };
+    return latest(newName) > latest(oldName) ? 1 : 0;
+  };
+
+  const remapDayModels = (models, ts, history) => {
+    const list = asArray(models);
+    if (!list.length || !Number.isFinite(ts) || !history?.periods?.length) return list;
+    const shares = new Map();
+    MODEL_ALIASES.forEach(([oldName, newName]) => {
+      const hasNew = list.some((m) => itemModel(m) === newName && (n(m.credits) > EPS || tokenTotal(m) > EPS));
+      if (hasNew) return;
+      const s = modelAliasShare(ts, oldName, newName, history);
+      if (s > EPS) shares.set(oldName, [newName, s]);
+    });
+    if (!shares.size) return list;
+
+    const merged = new Map();
+    const push = (model, speed, src, ratio) => {
+      const key = `${model}|${speed}`;
+      const row = merged.get(key) || {
+        model, speed, credits: 0,
+        uncached_text_input_tokens: 0, cached_text_input_tokens: 0, text_output_tokens: 0, text_total_tokens: 0,
+      };
+      row.credits += Math.max(0, n(src.credits)) * ratio;
+      row.uncached_text_input_tokens += Math.round(n(src.uncached_text_input_tokens) * ratio);
+      row.cached_text_input_tokens += Math.round(n(src.cached_text_input_tokens) * ratio);
+      row.text_output_tokens += Math.round(n(src.text_output_tokens) * ratio);
+      row.text_total_tokens += Math.round(n(src.text_total_tokens) * ratio);
+      merged.set(key, row);
+    };
+    list.forEach((m) => {
+      const name = itemModel(m);
+      const speed = speedName(m.speed);
+      const hit = shares.get(name);
+      if (!hit) {
+        push(name, speed, m, 1);
+        return;
+      }
+      const [newName, s] = hit;
+      if (s < 1 - EPS) push(name, speed, m, 1 - s);
+      push(newName, speed, m, s);
+    });
+    return [...merged.values()];
+  };
+
   // Team 接口有每个模型、每种速度的 Token，但 credits 全是 0（2026-11-02 实测），
   // 用量单位从每日明细接口补，那里的 credits 是相对值，和个人账号一样
-  const buildTeamDays = (list, breakdownList) => {
+  const buildTeamDays = (list, breakdownList, history) => {
     const byKey = (rows) => new Map(rows.map((r) => [String(r?.date || "").slice(0, 10), r]).filter(([key]) => key));
     const teamMap = byKey(list);
     const breakdownMap = byKey(breakdownList);
     const keys = [...new Set([...teamMap.keys(), ...breakdownMap.keys()])].sort();
     return keys
       .map((key) => {
+        const ts = utcDayStart(key);
         const row = teamMap.get(key);
         const breakdownRow = breakdownMap.get(key);
+        const breakdownModels = remapDayModels(breakdownRow?.models, ts, history);
+        const teamModels = remapDayModels(row?.models, ts, history);
         const credits = new Map();
-        asArray(breakdownRow?.models).forEach((m) => {
+        breakdownModels.forEach((m) => {
           const k = `${itemModel(m)}|${speedName(m.speed)}`;
           credits.set(k, (credits.get(k) || 0) + Math.max(0, n(m.credits)));
         });
-        const models = asArray(row?.models).map((m) => {
+        const models = teamModels.map((m) => {
           const p = tokenParts(m);
           const k = `${itemModel(m)}|${speedName(m.speed)}`;
           const c = credits.has(k) ? credits.get(k) : Math.max(0, n(m.credits));
@@ -373,7 +449,8 @@
         const total = sum(models, (m) => m.total);
         if (total <= EPS && !(sum(models, (m) => m.credits) > EPS)) return null;
         const parts = { input: sum(models, (m) => m.input), cached: sum(models, (m) => m.cached), output: sum(models, (m) => m.output) };
-        return makeDay(key, firstPositive(dayWeight(breakdownRow), dayWeight(row)), parts, total, models, { missingTokens: total <= EPS });
+        const weight = firstPositive(dayWeight(breakdownRow, breakdownModels), dayWeight(row, teamModels));
+        return makeDay(key, weight, parts, total, models, { missingTokens: total <= EPS });
       })
       .filter(Boolean);
   };
@@ -412,7 +489,7 @@
     return { shares: inverse.map((v) => v / inverseTotal), fallback: known.length !== weights.length };
   };
 
-  const buildPersonalDays = (totalsList, breakdownList) => {
+  const buildPersonalDays = (totalsList, breakdownList, history) => {
     const byKey = (list) =>
       new Map(list.map((r) => [String(r?.date || "").slice(0, 10), r]).filter(([key]) => key));
     const totalsMap = byKey(totalsList);
@@ -421,14 +498,16 @@
 
     return keys
       .map((key) => {
+        const ts = utcDayStart(key);
         const totalsRow = totalsMap.get(key);
         const breakdownRow = breakdownMap.get(key);
         const totals = totalsRow?.totals || totalsRow || {};
         const parts = tokenParts(totals);
         const total = tokenTotal(totals);
         const absCredits = Math.max(0, n(totals.credits));
-        const weight = dayWeight(breakdownRow);
-        let weights = asArray(breakdownRow?.models)
+        const breakdownModels = remapDayModels(breakdownRow?.models, ts, history);
+        const weight = dayWeight(breakdownRow, breakdownModels);
+        let weights = breakdownModels
           .map((m) => ({ model: itemModel(m), speed: speedName(m.speed), weight: n(m.credits) }))
           .filter((w) => w.weight > EPS);
         const hasBreakdown = weights.length > 0;
@@ -477,13 +556,21 @@
         console.warn("[Codex 额度透镜] 读取每日明细失败，跨周期的日子只能按时长拆", error);
         return [];
       });
-      return { mode: "team", days: buildTeamDays(extractList(team), rows) };
+      return { mode: "team", team: extractList(team), breakdown: rows };
     }
     const totalsParams = new URLSearchParams(params);
     totalsParams.set("workspace_user", "true");
     const [rows, totals] = await Promise.all([breakdown, api(`/backend-api/wham/analytics/daily-workspace-usage-counts?${totalsParams}`)]);
-    return { mode: "personal", days: buildPersonalDays(extractList(totals), extractList(rows)) };
+    return { mode: "personal", totals: extractList(totals), breakdown: extractList(rows) };
   }
+
+  const buildDaily = (raw, history) => ({
+    mode: raw.mode,
+    days:
+      raw.mode === "team"
+        ? buildTeamDays(raw.team, raw.breakdown, history)
+        : buildPersonalDays(raw.totals, raw.breakdown, history),
+  });
 
 
   // 官网自己只查 days=7；先试 30 天拿到更多周期，不行再退回 7 天
@@ -990,8 +1077,9 @@
     // 和官网一样一次查 30 天，切换周期时不用再请求
     const firstTs = dayOf(now - (RANGE_DAYS - 1) * DAY_MS);
     const params = new URLSearchParams({ start_date: utcDateKey(firstTs), end_date: utcDateKey(now), group_by: "day" });
-    const [daily, historyPayload] = await Promise.all([loadDaily(params), loadHistory()]);
+    const [dailyRaw, historyPayload] = await Promise.all([loadDaily(params), loadHistory()]);
     const history = parseHistory(historyPayload, weekly, range, now);
+    const daily = buildDaily(dailyRaw, history);
     const cycles = buildCycles(history, weekly, range, now);
     const quota = estimateQuota(cycles, daily.days, history, firstTs, now);
     assignDays(cycles, daily.days, history, quota, now);

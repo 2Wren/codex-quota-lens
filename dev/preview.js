@@ -9,6 +9,7 @@
 //   node dev/preview.js --month          生成的一个月用量，5 个周期加一次重置，对照真值核对每个周期分到的 credits
 //   node dev/preview.js --team           Team 账号（11/2 06:37Z 诊断），8 个提前结束的周期，历史里缺了一周
 //   node dev/preview.js --limited        Plus 账号（11/8 诊断），周期自然结束后新周期刚开始，5 小时额度已用完
+//   node dev/preview.js --alias          Plus 账号（11/28 诊断），每日明细把 gpt-6.2-astra 记成 gpt-6-astra
 //   node dev/preview.js --readme         重新生成 docs/screenshot*.png
 //
 // 默认夹具按 2026-10-31 的真实诊断信息和 v1.1 的 README 截图重建，时钟固定在那一刻（UTC+8 时区）。
@@ -895,6 +896,119 @@ const TEAM = (() => {
   };
 })();
 
+const ALIAS = (() => {
+  const now = Date.parse("2026-11-28T05:54:39.298Z");
+  const weekly = [
+    ["2026-11-22T12:58:38.994000Z", "2026-11-29T12:58:38.994000Z", false, { "gpt-5.6-luna": 1.2283190625, "gpt-6.2-astra": 6387.25655, "gpt-6.2-sol": 146.6835 }],
+    ["2026-11-15T10:51:59.496000Z", "2026-11-22T10:51:59.496000Z", false, { "codex-auto-review": 0.2, "gpt-5.6-luna": 0.8, "gpt-6-astra": 3130.9, "gpt-6.1-sol": 880.9, "gpt-6.2-astra": 2420.1, "gpt-6.2-sol": 2278.3 }],
+    ["2026-11-08T08:08:36.036000Z", "2026-11-15T08:08:36.036000Z", false, { "gpt-5.6-luna": 0.8, "gpt-6-astra": 9829.8, "gpt-6.1-sol": 103.5, "gpt-6.1-terra": 93.1 }],
+  ];
+  const short = [
+    ["2026-11-27T12:46:49.153000Z", "2026-11-27T17:46:49.153000Z", true, { "gpt-5.6-luna": 0.4923516, "gpt-6.2-astra": 4937.78464 }],
+    ["2026-11-27T06:57:35.153000Z", "2026-11-27T11:57:35.153000Z", true, { "gpt-5.6-luna": 1.39194, "gpt-6.2-astra": 5329.94608 }],
+    ["2026-11-26T11:58:00.831000Z", "2026-11-26T16:58:00.831000Z", false, { "gpt-5.6-luna": 0.2522808, "gpt-6.2-astra": 10085.46896 }],
+    ["2026-11-26T05:22:48.204000Z", "2026-11-26T10:22:48.204000Z", true, { "gpt-5.6-luna": 3.4568952, "gpt-6.2-astra": 4666.94064 }],
+    ["2026-11-25T05:04:40.904000Z", "2026-11-25T10:04:40.904000Z", true, { "gpt-5.6-luna": 0.5542896, "gpt-6.2-astra": 2984.20224 }],
+    ["2026-11-24T13:33:04.951000Z", "2026-11-24T18:33:04.951000Z", true, { "gpt-5.6-luna": 0.3674988, "gpt-6.2-astra": 267.65184 }],
+    ["2026-11-24T04:33:31.736000Z", "2026-11-24T09:33:31.736000Z", true, { "gpt-5.6-luna": 0.2462868, "gpt-6.2-astra": 357.55008 }],
+    ["2026-11-23T13:29:50.682000Z", "2026-11-23T18:29:50.682000Z", true, { "gpt-5.6-luna": 0.3444108, "gpt-6.2-astra": 2527.8512 }],
+    ["2026-11-23T06:19:21.832000Z", "2026-11-23T11:19:21.832000Z", true, { "gpt-5.6-luna": 0.4952376, "gpt-6.2-astra": 8909.08, "gpt-6.2-sol": 938.7744 }],
+    ["2026-11-22T09:44:33.159000Z", "2026-11-22T14:44:33.159000Z", true, { "gpt-5.6-luna": 0.8070144, "gpt-6.2-astra": 1803.6592, "gpt-6.2-sol": 108.46682 }],
+    ["2026-11-22T03:31:34.579000Z", "2026-11-22T08:31:34.579000Z", true, { "gpt-5.6-luna": 0.4894656, "gpt-6.2-astra": 5525.37296, "gpt-6.2-sol": 4191.596612 }],
+    ["2026-11-21T18:18:58.922000Z", "2026-11-21T23:18:58.922000Z", true, { "gpt-5.6-luna": 0.3, "gpt-6.2-sol": 1603.1 }],
+    ["2026-11-21T06:17:11.780000Z", "2026-11-21T11:17:11.780000Z", false, { "gpt-5.6-luna": 0.6, "gpt-6.2-astra": 5080.3, "gpt-6.2-sol": 4953.8 }],
+    ["2026-11-20T05:23:36.085000Z", "2026-11-20T10:23:36.085000Z", true, { "gpt-5.6-luna": 0.8, "gpt-6.2-astra": 3205 }],
+    ["2026-11-19T15:33:51.990000Z", "2026-11-19T20:33:51.990000Z", true, { "gpt-6.2-sol": 674.4 }],
+    ["2026-11-19T10:33:33.532000Z", "2026-11-19T15:33:33.532000Z", true, { "gpt-5.6-luna": 0.8, "gpt-6.2-astra": 686.3, "gpt-6.2-sol": 1910.9 }],
+    ["2026-11-18T05:29:41.905000Z", "2026-11-18T10:29:41.905000Z", true, { "gpt-5.6-luna": 0.5, "gpt-6.2-sol": 1139.1 }],
+    ["2026-11-16T12:35:56.151000Z", "2026-11-16T17:35:56.151000Z", true, { "gpt-6-astra": 6278.9, "gpt-6.1-sol": 763.3 }],
+    ["2026-11-16T07:06:43.176000Z", "2026-11-16T12:06:43.176000Z", true, { "gpt-5.6-luna": 0.8, "gpt-6-astra": 3711.5, "gpt-6.1-sol": 4874.4 }],
+    ["2026-11-15T10:51:59.496000Z", "2026-11-15T15:51:59.496000Z", false, { "codex-auto-review": 1.2, "gpt-5.6-luna": 0.4, "gpt-6-astra": 10047.3 }],
+    ["2026-11-13T13:11:20.728000Z", "2026-11-13T18:11:20.728000Z", false, { "gpt-6-astra": 4633.5 }],
+    ["2026-11-13T07:22:52.948000Z", "2026-11-13T12:22:52.948000Z", true, { "gpt-5.6-luna": 0.4, "gpt-6-astra": 5077.4 }],
+    ["2026-11-13T01:58:22.344000Z", "2026-11-13T06:58:22.344000Z", true, { "gpt-6-astra": 802.7 }],
+    ["2026-11-12T13:59:11.048000Z", "2026-11-12T18:59:11.048000Z", false, { "gpt-5.6-luna": 2.2, "gpt-6-astra": 10121.9 }],
+    ["2026-11-11T11:05:56.663000Z", "2026-11-11T16:05:56.663000Z", true, { "gpt-5.6-luna": 0.4, "gpt-6-astra": 3662.5 }],
+    ["2026-11-11T04:50:11.948000Z", "2026-11-11T09:50:11.948000Z", true, { "gpt-6-astra": 9632.1 }],
+    ["2026-11-10T01:37:42.810000Z", "2026-11-10T06:37:42.810000Z", false, { "gpt-5.6-luna": 1, "gpt-6-astra": 10072.4 }],
+    ["2026-11-09T14:24:26.313000Z", "2026-11-09T19:24:26.313000Z", true, { "gpt-5.6-luna": 0.4, "gpt-6-astra": 6478.3 }],
+    ["2026-11-09T08:48:57.916000Z", "2026-11-09T13:48:57.916000Z", true, { "gpt-5.6-luna": 0.4, "gpt-6-astra": 3012, "gpt-6.1-terra": 7.9 }],
+    ["2026-11-09T01:58:15.227000Z", "2026-11-09T06:58:15.227000Z", true, { "gpt-6.1-sol": 581.7 }],
+    ["2026-11-08T14:33:37.370000Z", "2026-11-08T19:33:37.370000Z", true, { "gpt-6.1-sol": 81 }],
+    ["2026-11-08T08:08:36.074000Z", "2026-11-08T13:08:36.074000Z", false, { "gpt-5.6-luna": 0.4, "gpt-6-astra": 9418, "gpt-6.1-terra": 587.7 }],
+  ];
+  const period = ([s, e, complete, models], minutes) => {
+    const bp = Object.values(models).reduce((a, b) => a + b, 0);
+    return {
+      window_minutes: minutes,
+      plan_type: "plus",
+      starts_at: s,
+      ends_at: e,
+      accounting_complete: complete,
+      used_basis_points: bp,
+      breakdowns: [
+        { dimension: "model", rows: rows(Object.entries(models)) },
+        { dimension: "thread_source", rows: rows([["user", bp]]) },
+      ],
+    };
+  };
+  const DAYS = [
+    ["2026-11-08", 270.2, 12824183, { "gpt-6.1-sol": 0.21, "gpt-6-astra": 35.82, "gpt-6.1-terra": 1.63 }],
+    ["2026-11-09", 265.4, 8328344, { "gpt-6.1-sol": 2.02, "gpt-6-astra": 34.96, "gpt-6.1-terra": 0.01 }],
+    ["2026-11-10", 255.7, 6564739, { "gpt-6-astra": 35.64 }],
+    ["2026-11-11", 358.4, 8844380, { "gpt-6-astra": 49.96 }],
+    ["2026-11-12", 274.8, 6628289, { "gpt-6-astra": 38.31, "gpt-5.6-luna": 0.01 }],
+    ["2026-11-13", 316.9, 5512671, { "gpt-6-astra": 28.45, "gpt-6-astra:fast": 15.73 }],
+    ["2026-11-15", 254.2, 7453843, { "gpt-6-astra": 35.44 }],
+    ["2026-11-16", 450.6, 33918056, { "gpt-6.1-sol": 15.79, "gpt-6-astra": 47.03 }],
+    ["2026-11-18", 40.5, 7895832, { "gpt-6.2-sol": 5.65 }],
+    ["2026-11-19", 126.2, 28422166, { "gpt-6-astra": 2.55, "gpt-6.2-sol": 15.04 }],
+    ["2026-11-20", 84.1, 3544070, { "gpt-6-astra": 11.72 }],
+    ["2026-11-21", 305.5, 51695862, { "gpt-6-astra": 18.5, "gpt-6.2-sol": 24.1 }],
+    ["2026-11-22", 266.51788, 32442631, { "gpt-6-astra": 23.3, "gpt-6.2-sol": 13.86 }],
+    ["2026-11-23", 406.129001, 23529384, { "gpt-6-astra": 52.69, "gpt-6.2-sol": 3.93 }],
+    ["2026-11-24", 13.247064, 472407, { "gpt-6-astra": 1.84 }],
+    ["2026-11-25", 63, 3101852, { "gpt-6-astra": 8.78 }],
+    ["2026-11-26", 255.2, 10071001, { "gpt-6-astra": 24.54, "gpt-6-astra:fast": 11.02, "gpt-5.6-luna": 0.01 }],
+    ["2026-11-27", 172.9, 8033400, { "gpt-6-astra": 24.1, "gpt-5.6-luna": 0.01 }],
+  ];
+  // 按 10/31 最大日 717.3 credits 还原成绝对 credits，normalize 后和真实诊断一致
+  const K = 7.173;
+  const breakdown = DAYS.map(([d, , , m]) => day(d, Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v * K]))));
+  const totals = DAYS.map(([d, abs, tok]) => {
+    const input = Math.round(tok * 0.04);
+    const output = Math.round(tok * 0.003);
+    return counts(d, abs, input, tok - input - output, output);
+  });
+  return {
+    now,
+    usage: () => ({
+      ...resetUsage(),
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: { used_percent: 97, limit_window_seconds: 18000, reset_after_seconds: 8301, reset_at: 1795853576 },
+        secondary_window: { used_percent: 81, limit_window_seconds: 604800, reset_after_seconds: 111843, reset_at: 1795957119 },
+      },
+      model_usage: { "gpt-6-astra": { available: true, available_at: null, credits_would_enable: false } },
+      rate_limit_reset_credits: { available_count: 3, applicable_available_count: 0 },
+    }),
+    history: () => ({
+      data_as_of: "2026-11-28T00:00:00Z",
+      coverage_start: "2026-10-29T00:00:00Z",
+      coverage_complete: false,
+      approximate: true,
+      boundary_tolerance_seconds: 60,
+      periods: [
+        ...weekly.map((w) => period(w, 10080)),
+        ...short.map((s) => period(s, 300)),
+      ].sort((a, b) => b.starts_at.localeCompare(a.starts_at)),
+    }),
+    breakdown,
+    totals,
+  };
+})();
+
 const inRange = (list, url) => {
   const from = url.searchParams.get("start_date") || "0000-00-00";
   const to = url.searchParams.get("end_date") || "9999-99-99";
@@ -1209,8 +1323,8 @@ function report(label, { views, requests, problems, saved, diag }, opts) {
     }
     return;
   }
-  const name = ["reset", "settled", "month", "team", "limited"].find((k) => args.has(`--${k}`)) || "";
-  const scenario = { reset: RESET, settled: SETTLED, month: MONTH, team: TEAM, limited: LIMITED }[name] || BASE;
+  const name = ["reset", "settled", "month", "team", "limited", "alias"].find((k) => args.has(`--${k}`)) || "";
+  const scenario = { reset: RESET, settled: SETTLED, month: MONTH, team: TEAM, limited: LIMITED, alias: ALIAS }[name] || BASE;
   const opts = { mobile: args.has("--mobile"), dark: args.has("--dark"), noHistory: args.has("--no-history"), scenario };
   const tag = [opts.mobile ? "mobile" : "desktop", opts.dark ? "dark" : "light", name, opts.noHistory ? "nohistory" : ""]
     .filter(Boolean)
