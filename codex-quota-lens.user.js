@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.7
+// @version      1.8
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
 // @author       Wren, Claude
 // @match        https://chatgpt.com/*
@@ -21,13 +21,15 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.7";
+  const VERSION = "1.8";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
   const EPS = 1e-9;
   const FOLD_KEY = "codex-quota-lens:folds";
   const RANGE_DAYS = 30;
+  // 换算比例至少要用到多少已结算的周额度
+  const QUOTA_SAMPLE = 0.5;
 
   // 美元 / 1M tokens（OpenAI API 标准价）；fast / ultrafast 为 Codex 订阅额度下相对 Standard 的倍率
   const PRICES = {
@@ -768,13 +770,21 @@
     return both.length ? sum(both, (d) => d.absCredits) / sum(both, unitsOf) : NaN;
   };
 
-  // 每 100% 周额度合多少（相对值）：从明细能覆盖到的最早一个周期起，已结算整天的用量 ÷ 这些周期已结算用量之和。
+  // 每 100% 周额度合多少（相对值）：最近几个周期里已结算整天的用量 ÷ 这些周期已结算用量之和。
+  // 官网会调整计量（2026-11-25 前后更正 GPT-6.2，Plus 从约 1800 credits 降到约 1090），所以不能拿 30 天平均；
+  // 比例每天又会差 20% 左右，所以从最近的周期往前取，已结算加起来够 QUOTA_SAMPLE 才停。
   // 只算属于这些周期的那部分：最早那天里更早周期的、历史里缺了的周期的用量都按 dayShares 扣掉
   const estimateQuota = (cycles, days, history, firstTs, now) => {
     const asOf = history?.asOf;
     if (!Number.isFinite(asOf)) return NaN;
-    const set = cycles.filter((c) => c.start >= firstTs);
-    if (!set.length || set.some((c) => !Number.isFinite(c.settled))) return NaN;
+    const covered = cycles.filter((c) => c.start >= firstTs).sort((x, y) => y.start - x.start);
+    if (!covered.length || covered.some((c) => !Number.isFinite(c.settled))) return NaN;
+    let used = 0;
+    const set = covered.filter((c) => {
+      if (used >= QUOTA_SAMPLE) return false;
+      used += c.settled;
+      return true;
+    });
     const from = dayOf(Math.min(...set.map((c) => c.start)));
     const settledDays = days.filter((d) => d.ts >= from && d.ts + DAY_MS <= asOf);
     if (settledDays.some((d) => d.total > EPS && !(unitsOf(d) > EPS))) return NaN;
@@ -786,7 +796,6 @@
       const outside = lost + sum(owners, (c) => (set.includes(c) ? 0 : shares[owners.indexOf(c)]));
       units += unitsOf(d) * Math.max(0, 1 - outside);
     });
-    const used = sum(set, (c) => c.settled);
     return used > 0.005 && units > EPS ? units / used : NaN;
   };
 
@@ -919,6 +928,12 @@
     // 过去的周期没有实时值；结束时间晚于结算截止的，用每日明细里还没结算的 credits 估出剩下那段
     const unsettledUnits = !c.current && Number.isFinite(asOf) ? sum(days.filter((d) => d.ts + DAY_MS > asOf), unitsOf) : 0;
     const estimated = !c.current && hasSettled && quota > EPS ? unsettledUnits / quota : 0;
+    // 结算截止之后、周期结束之前，有哪天连每日明细都没有（当天的明细常常还没出来），那天的用量就估不出来，实际可能更高
+    const dailyDays = new Set(asArray(data.days).map((d) => d.ts));
+    let atLeast = unsettledUnits > EPS && !(quota > EPS);
+    if (!c.current && hasSettled && Number.isFinite(asOf)) {
+      for (let ts = dayOf(Math.max(asOf, c.start)); ts + 60000 < c.until; ts += DAY_MS) atLeast ||= !dailyDays.has(ts);
+    }
     const live = c.current ? c.live : Math.max(0, n(settled)) + estimated;
     const livePercent = c.current ? c.livePercent : live * 100;
     const pending = c.current ? (hasSettled ? Math.max(0, live - settled) : 0) : estimated;
@@ -1050,7 +1065,7 @@
 
     return {
       mode, range, now, live, livePercent, settled, hasSettled, pending, asOf,
-      current: c.current, cut: c.cut, partial: c.partial, incomplete: c.incomplete, estimated: estimated > 0.0005,
+      current: c.current, cut: c.cut, partial: c.partial, incomplete: c.incomplete, estimated: estimated > 0.0005, atLeast,
       nav: { index, count: cycles.length },
       models, colorOf, days, quotaApprox,
       quotaTotal: quotaApprox ? base : settled,
@@ -1143,7 +1158,7 @@
       const lag = !(Number.isFinite(v.asOf) && v.asOf < v.range.end)
         ? ""
         : v.estimated
-          ? `官网只结算到 ${esc(fmtTime(v.asOf))}，之后的 ${fmtPct(v.pending)} 是按每日明细估的。`
+          ? `官网只结算到 ${esc(fmtTime(v.asOf))}，之后的 ${fmtPct(v.pending)} 是按每日明细估的${v.atLeast ? "，没有明细的日子还没算进来" : ""}。`
           : `官网只结算到 ${esc(fmtTime(v.asOf))}，之后的用量还没算进来。`;
       return ended + lag;
     }
@@ -1199,7 +1214,7 @@
         <div class="ql-key"><span class="ql-swatch" style="background:${swatchSettled}"></span>已用 <b>${fmtPct(v.settled)}</b>${
           Number.isFinite(v.asOf) && v.asOf < v.range.end ? `<span class="ql-key-note">截至 ${esc(fmtTime(v.asOf))}</span>` : ""
         }</div>
-        <div class="ql-key"><span class="ql-swatch ql-swatch-empty"></span>没用到 <b>${fmtPct(Math.max(0, 1 - v.settled))}</b></div>`
+        <div class="ql-key"><span class="ql-swatch ql-swatch-empty"></span>${v.atLeast ? "最多剩" : "没用到"} <b>${fmtPct(Math.max(0, 1 - v.settled))}</b></div>`
       : v.hasSettled
       ? `
         <div class="ql-key"><span class="ql-swatch" style="background:${swatchSettled}"></span>已结算 <b>${fmtPct(v.settled)}</b>${
@@ -1213,6 +1228,7 @@
         <div class="ql-key"><span class="ql-swatch" style="background:var(--accent)"></span>已用 <b>${fmtPct(v.live)}</b><span class="ql-key-note">实时</span></div>
         <div class="ql-key"><span class="ql-swatch ql-swatch-empty"></span>剩余 <b>${fmtPct(Math.max(0, 1 - v.live))}</b></div>`;
 
+    const lead = v.current ? "本周额度已用" : v.estimated ? "这个周期大约用了" : v.atLeast ? "这个周期至少用了" : "这个周期用了";
     const short = v.shortWindow
       ? `<div class="ql-short">
            <span>${esc(fmtWindow(v.shortWindow.minutes))}窗口</span>
@@ -1227,11 +1243,11 @@
         <div class="ql-top">
           <div class="ql-num">${esc(trim(v.livePercent, 1))}<small>%</small></div>
           <div class="ql-top-text">
-            <p class="ql-lead">${v.current ? "本周额度已用" : v.estimated ? "这个周期大约用了" : "这个周期用了"}</p>
+            <p class="ql-lead">${lead}</p>
             <p class="ql-pace">${paceSentence(v)}</p>
           </div>
         </div>
-        <div class="ql-bar${marker ? " ql-has-marker" : ""}" role="img" aria-label="${v.current ? "本周额度已用" : "这个周期用了"} ${fmtPct(v.live)}${v.hasSettled ? `，其中已结算 ${fmtPct(v.settled)}` : ""}">
+        <div class="ql-bar${marker ? " ql-has-marker" : ""}" role="img" aria-label="${lead} ${fmtPct(v.live)}${v.hasSettled ? `，其中已结算 ${fmtPct(v.settled)}` : ""}">
           <div class="ql-fill">${segments}</div>
           ${marker}
         </div>
