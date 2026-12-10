@@ -8,8 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "../codex-quota-lens.user.js
 const context = vm.createContext({ window: {} });
 const end = source.indexOf("  const STYLE =");
 assert.ok(end > 0, "找不到样式常量前的计算与渲染代码");
-vm.runInContext(source.slice(0, end) + "globalThis.check = { buildTeamDays, buildCycles, buildView, renderFigures, renderModels, renderWindows, renderNotices };})();", context);
-const { buildTeamDays, buildCycles, buildView, renderFigures, renderModels, renderWindows, renderNotices } = context.check;
+vm.runInContext(source.slice(0, end) + "globalThis.check = { buildTeamDays, buildCycles, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths };})();", context);
+const { buildTeamDays, buildCycles, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths } = context.check;
 const model = (name, input, cached = 0, output = 0) => ({
   model: name, speed: "standard", credits: 0,
   uncached_text_input_tokens: input, cached_text_input_tokens: cached, text_output_tokens: output,
@@ -108,4 +108,48 @@ for (const state of [
 }
 view.periods[0].complete = true;
 assert.doesNotMatch(renderWindows(view, {}), /class="ql-window-incomplete"/);
-console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token 和数据完整性提示。");
+
+const staleDays = buildTeamDays(
+  [{ date: "2026-12-01", models: [model("gpt-6.2-astra", 1000)] }, { date: "2026-12-02", models: [model("gpt-6.2-astra", 1000)] }],
+  [{ date: "2026-12-01", models: [{ model: "gpt-6.2-astra", speed: "standard", credits: 30 }] }, { date: "2026-12-02", models: [{ model: "gpt-6.2-astra", speed: "standard", credits: 150 }] }],
+);
+const staleData = {
+  mode: "personal", usage: {}, now: Date.parse("2026-12-10T06:00:00Z"), minutes: 10080, quota: 100, days: staleDays,
+  history: { asOf: Date.parse("2026-12-02T00:00:00Z"), periods: [] },
+  cycles: [{
+    start: Date.parse("2026-12-01T12:00:00Z"), end: Date.parse("2026-12-06T13:00:00Z"), until: Date.parse("2026-12-06T13:00:00Z"),
+    known: true, current: false, cut: true, partial: false, settled: 0.3, live: 0.3, days: staleDays,
+    breakdowns: { model: [{ key: "gpt-6.2-astra", ratio: 0.3 }] },
+  }],
+};
+view = buildView(staleData, 0);
+assert.equal(view.estOverflow, true);
+assert.equal(view.estimated, false);
+assert.equal(view.atLeast, true);
+close(view.live, 0.3);
+assert.match(renderHero(view), /这个周期至少用了/);
+assert.match(renderHero(view), /暂不估算/);
+assert.match(renderNotices(view), /超出单周期上限/);
+
+staleData.quota = 200;
+view = buildView(staleData, 0);
+assert.equal(view.estOverflow, false);
+assert.equal(view.estimated, true);
+close(view.live, 1.05);
+
+assert.deepEqual(
+  diagPaths([
+    "/backend-api/wham/usage",
+    "/backend-api/pageConfigs/usage_limits",
+    "/backend-api/conversations?limit=20",
+    "/backend-api/messaging/rooms/6b10494ad01883e890e8904b845bc013/messages?limit=32",
+    "/backend-api/wham/items/6f2d9c41-8b7e-4a35-9e10-c4a7b2d8e5f3/6b10494ad01883e890e8904b845bc013?limit=10",
+  ]),
+  [
+    "/backend-api/wham/usage",
+    "/backend-api/pageConfigs/usage_limits",
+    "/backend-api/wham/items/<uuid>/<id>?limit=10",
+  ],
+);
+
+console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退与诊断路径脱敏。");
