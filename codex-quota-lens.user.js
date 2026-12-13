@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.9
+// @version      1.10
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
 // @author       Wren, Claude
 // @match        https://chatgpt.com/*
@@ -21,7 +21,7 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.9";
+  const VERSION = "1.10";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
@@ -33,6 +33,7 @@
 
   // 美元 / 1M tokens（OpenAI API 标准价）；fast / ultrafast 为 Codex 订阅额度下相对 Standard 的倍率
   const PRICES = {
+    "gpt-6.3-astra": { input: 8, cached: 0.4, output: 40, fast: 2 },
     "gpt-6.2-astra": { input: 8, cached: 0.4, output: 40, fast: 2, ultrafast: 6 },
     "gpt-6.2-sol": { input: 2, cached: 0.1, output: 10, fast: 2, ultrafast: 6 },
     "gpt-6-astra": { input: 10, cached: 1, output: 50, fast: 2.5, ultrafast: 8 },

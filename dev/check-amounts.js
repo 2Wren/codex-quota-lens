@@ -8,8 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "../codex-quota-lens.user.js
 const context = vm.createContext({ window: {} });
 const end = source.indexOf("  const STYLE =");
 assert.ok(end > 0, "找不到样式常量前的计算与渲染代码");
-vm.runInContext(source.slice(0, end) + "globalThis.check = { buildTeamDays, buildCycles, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths };})();", context);
-const { buildTeamDays, buildCycles, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths } = context.check;
+vm.runInContext(source.slice(0, end) + "globalThis.check = { buildTeamDays, buildPersonalDays, buildCycles, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths };})();", context);
+const { buildTeamDays, buildPersonalDays, buildCycles, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths } = context.check;
 const model = (name, input, cached = 0, output = 0) => ({
   model: name, speed: "standard", credits: 0,
   uncached_text_input_tokens: input, cached_text_input_tokens: cached, text_output_tokens: output,
@@ -88,6 +88,51 @@ assert.equal(view.missingDays, 1);
 assert.equal(view.amountParts[1].usd, 0);
 assert.match(renderModels(view), /没有公开 API 价格/);
 assert.match(renderModels(view), /没有 Token 明细/);
+
+const astra63Days = buildPersonalDays([
+  countsAstra63("2026-12-11", 155),
+  countsAstra63("2026-12-12", 310),
+], [
+  { date: "2026-12-11", models: [{ model: "gpt-6.3-astra", speed: "standard", credits: 100 }] },
+  { date: "2026-12-12", models: [{ model: "gpt-6.3-astra", speed: "fast", credits: 100 }] },
+]);
+function countsAstra63(date, credits) {
+  return { date, totals: {
+    credits, uncached_text_input_tokens: 500000, cached_text_input_tokens: 5000000,
+    text_output_tokens: 5000, text_total_tokens: 5505000,
+  } };
+}
+const astra63Data = {
+  mode: "personal", usage: {}, now: Date.parse("2026-12-13T06:25:22.420Z"), minutes: 10080,
+  history: { asOf: Date.parse("2026-12-12T00:00:00Z"), periods: [] },
+  cycles: [{ start: Date.parse("2026-12-11T00:00:00Z"), end: Date.parse("2026-12-18T00:00:00Z"),
+    until: Date.parse("2026-12-18T00:00:00Z"), known: true, current: true, partial: false,
+    settled: 0.1, live: 0.3, days: astra63Days,
+    breakdowns: { model: [{ key: "gpt-6.3-astra", ratio: 0.1 }] },
+  }],
+};
+view = buildView(astra63Data, 0);
+checkTotals(view);
+assert.equal(view.tokens, 11010000);
+close(view.amountParts[0].usd, 6.2);
+close(view.amountParts[1].usd, 12.4);
+close(view.usd, 18.6);
+close(view.models.reduce((total, row) => total + row.quota, 0), 0.1);
+assert.equal(view.models.length, 2);
+for (const row of view.models) {
+  assert.equal(row.model, "gpt-6.3-astra");
+  assert.equal(row.total, 5505000);
+  assert.equal(row.fallback, false);
+}
+assert.doesNotMatch(renderModels(view), /没有公开 API 价格/);
+assert.match(renderModels(view), /gpt-6\.3-astra/);
+assert.match(renderModels(view), /\$12\.40（未结算）/);
+astra63Data.cycles[0].days = buildTeamDays([
+  { date: "2026-12-11", models: [{ ...model("gpt-6.3-astra", 500000, 5000000, 5000), speed: "ultrafast" }] },
+], []);
+view = buildView(astra63Data, 0);
+assert.equal(view.models[0].unknownPricing, true);
+assert.match(renderModels(view), /没有公开 API 价格/);
 
 const period = { start, end: finish, minutes: 10080, used: 0.1, complete: false, breakdowns: {} };
 const cycles = buildCycles({ current: period, periods: [period], asOf: data.history.asOf },
