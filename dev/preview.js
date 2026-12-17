@@ -13,6 +13,7 @@
 //   node dev/preview.js --stale          同一个 Plus 账号（12/10 诊断），官网历史停更 8 天，中间漏掉重置周期
 //   node dev/preview.js --catchup        同一个 Plus 账号（12/11 诊断），结算推进到 12/5，补回中间的重置周期
 //   node dev/preview.js --astra          同一个 Plus 账号（12/13 诊断），新增 6.3 Astra，重置当天尚未结算
+//   node dev/preview.js --gap            同一个 Plus 账号（12/17 诊断），历史缺少 12/12 与 12/16 两个每周窗口，由 5 小时窗口补全
 //   node dev/preview.js --readme         重新生成 docs/screenshot*.png
 //
 // 默认夹具按 2026-10-31 的真实诊断信息和 v1.1 的 README 截图重建，时钟固定在那一刻（UTC+8 时区）。
@@ -1258,6 +1259,93 @@ const ASTRA = (() => {
   };
 })();
 
+// 12/17 09:00Z：历史推进到 12/17 00:00，返回 63 个窗口（7 个每周、56 个 5 小时），
+// 12/06 的结束时间已缩到 12/12 03:58:59Z，但 12/12 与 12/16 两个每周窗口缺失，5 小时窗口全部存在。
+const GAP = (() => {
+  const now = Date.parse("2026-12-17T09:00:37.340Z");
+  const makeShort = ([start, end, complete, models, sources]) => {
+    const used = Object.values(models).reduce((total, value) => total + value, 0);
+    return {
+      window_minutes: 300, plan_type: "plus", starts_at: start, ends_at: end,
+      accounting_complete: complete, used_basis_points: used,
+      breakdowns: [
+        { dimension: "model", rows: rows(Object.entries(models)) },
+        { dimension: "thread_source", rows: rows(Object.entries(sources)) },
+      ],
+    };
+  };
+  const recentShort = [
+    ["2026-12-16T15:34:52.292000Z", "2026-12-16T20:34:52.292000Z", true, { "gpt-5.6-luna": 0.2544564, "gpt-6.3-astra": 1483.106028 }, { thread_title: 0.2544564, user: 1483.106028 }],
+    ["2026-12-16T10:32:51.660000Z", "2026-12-16T15:32:51.660000Z", false, { "gpt-5.6-luna": 0.5151288, "gpt-6.3-astra": 5489.306796 }, { system: 25.589808, thread_title: 7.4545368, user: 5456.77758 }],
+    ["2026-12-16T04:18:10.770000Z", "2026-12-16T09:18:10.770000Z", true, { "gpt-6-2-thinking": 127.0033, "gpt-6.3-astra": 891.129336 }, { unknown: 127.0033, user: 891.129336 }],
+    ["2026-12-15T07:53:46.960000Z", "2026-12-15T12:53:46.960000Z", true, { "gpt-5.6-luna": 0.4278828, "gpt-6.3-astra": 1976.3838 }, { thread_title: 0.4278828, user: 1976.3838 }],
+    ["2026-12-14T07:54:10.243000Z", "2026-12-14T12:54:10.243000Z", true, { "gpt-5.6-luna": 1.4084568, "gpt-6.3-astra": 1333.38048 }, { thread_title: 1.4084568, user: 1333.38048 }],
+    ["2026-12-13T18:01:27.178000Z", "2026-12-13T23:01:27.178000Z", true, { "gpt-6.3-astra": 3040.4256 }, { user: 3040.4256 }],
+    ["2026-12-12T09:34:10.395000Z", "2026-12-12T14:34:10.395000Z", true, { "gpt-6.3-astra": 9023.88432 }, { user: 9023.88432 }],
+    ["2026-12-12T04:34:06.592000Z", "2026-12-12T09:34:06.592000Z", true, { "gpt-5.6-luna": 1.5693624, "gpt-6.3-astra": 8401.628544 }, { thread_title: 1.5693624, unknown: 77.623056, user: 8324.005488 }],
+  ];
+  const baseHistory = ASTRA.history();
+  const history = {
+    ...baseHistory,
+    data_as_of: "2026-12-17T00:00:00Z",
+    coverage_start: "2026-11-17T00:00:00Z",
+    periods: [
+      ...recentShort.map(makeShort),
+      ...baseHistory.periods
+        .filter((p) => p.window_minutes === 10080 ? p.starts_at >= "2026-11-15" : p.starts_at >= "2026-11-18")
+        .map((p) => (p.window_minutes === 10080 && p.starts_at.startsWith("2026-12-06")
+          ? { ...p, ends_at: "2026-12-12T03:58:59Z" }
+          : p)),
+    ].sort((left, right) => right.starts_at.localeCompare(left.starts_at)),
+  };
+  const extraBreakdown = [
+    ["2026-12-12", { "gpt-6.3-astra": 99.99551907999849 }],
+    ["2026-12-13", { "gpt-6.3-astra:fast": 18.300733463445916 }],
+    ["2026-12-14", { "gpt-6.3-astra": 8.56 }],
+    ["2026-12-15", { "gpt-6.3-astra": 11.34 }],
+    ["2026-12-16", { "gpt-6.3-astra": 49.09 }],
+  ];
+  const syntheticCounts = (date, abs, tok) => {
+    const input = Math.round(tok * 0.04);
+    const output = Math.round(tok * 0.003);
+    return counts(date, abs, input, tok - input - output, output);
+  };
+  return {
+    now,
+    usage: () => ({
+      ...ASTRA.usage(),
+      rate_limit: {
+        allowed: true, limit_reached: false,
+        primary_window: { used_percent: 68, limit_window_seconds: 18000, reset_after_seconds: 5684, reset_at: 1797503717 },
+        secondary_window: { used_percent: 23, limit_window_seconds: 604800, reset_after_seconds: 501480, reset_at: 1797999513 },
+      },
+    }),
+    history: () => history,
+    breakdown: [
+      ...ASTRA.breakdown.filter((r) => r.date >= "2026-11-18" && r.date <= "2026-12-11"),
+      ...extraBreakdown.map(([date, models]) => day(date, { "gpt-6.3-astra": 0, "gpt-6.3-astra:fast": 0, "gpt-5.6-luna": 0, ...models })),
+    ],
+    totals: [
+      ...CATCHUP.totals.filter((r) => r.date >= "2026-11-18" && r.date <= "2026-12-10"),
+      counts("2026-12-11", 8.642042, 47078, 217984, 1540),
+      counts("2026-12-12", 788.811226, 719068, 44957440, 196605),
+      counts("2026-12-13", 144.35824, 85483, 2945152, 25631),
+      syntheticCounts("2026-12-14", 67.6, 4170596),
+      syntheticCounts("2026-12-15", 89.4, 5307572),
+      syntheticCounts("2026-12-16", 387.2, 18359682),
+    ],
+    expectedComputed: {
+      weeklyCount: 7, shortCount: 56, quotaApprox: false,
+      per100: 1976, shortRatio: 0.15625, live: 0.23, previousEstimated: false,
+      cutThrough: 6, partialFrom: 8, derivedIndices: [0, 1],
+      settled: [12.49, 37.15, 61.98, 89.5, 34, 38.6, 52.06, 97.9, 87.11],
+      amounts: [387, 1090, 728, 1076, 469, 446, 560, 1292, 808],
+      resetDay: ["2026-12-16", "2026-12-12"],
+      prevModel: "gpt-6.3-astra",
+    },
+  };
+})();
+
 const inRange = (list, url) => {
   const from = url.searchParams.get("start_date") || "0000-00-00";
   const to = url.searchParams.get("end_date") || "9999-99-99";
@@ -1541,15 +1629,17 @@ function report(label, { views, requests, problems, saved, diag }, opts) {
         const current = views[0].check;
         const previous = views[1]?.check;
         const ok = historySample?.periodCount === 63
-          && historySample.weekly.length === 8 && historySample.short.length === 55
-          && current?.live === (expected.live ?? 0.62) && current?.quotaApprox === true
+          && historySample.weekly.length === (expected.weeklyCount ?? 8)
+          && historySample.short.length === (expected.shortCount ?? 55)
+          && current?.live === (expected.live ?? 0.62) && current?.quotaApprox === (expected.quotaApprox ?? true)
           && previous?.estimated === (expected.previousEstimated ?? true) && previous?.estOverflow === false && previous?.atLeast === false
           && computed.cycles.length === expected.amounts.length
           && Math.abs(computed.per100 - expected.per100) <= 1
           && computed.shortRatio === expected.shortRatio
           && computed.cycles.every((c, i) => Math.abs(c.amount - expected.amounts[i]) <= 2
             && c.settled === expected.settled[i] && c.current === (i === 0)
-            && c.cut === (i >= 1 && i <= (expected.cutThrough ?? 4)) && c.partial === (i >= (expected.partialFrom ?? 7)))
+            && c.cut === (i >= 1 && i <= (expected.cutThrough ?? 4)) && c.partial === (i >= (expected.partialFrom ?? 7))
+            && c.derived === (expected.derivedIndices ? expected.derivedIndices.includes(i) : false))
           && expected.resetDay.every((d, i) => computed.cycles[i].days.includes(d));
         console.log(`核对    新诊断的换算比例、周期用量及重置当天拆分  ${ok ? "一致（允许舍入误差）" : "不一致！"}`);
         if (!ok) process.exitCode = 1;
@@ -1559,6 +1649,13 @@ function report(label, { views, requests, problems, saved, diag }, opts) {
             && !views[0].notices.some((notice) => notice.includes("没有公开 API 价格"));
           console.log(`核对    新模型的名称、金额计价及近似额度  ${priced ? "通过" : "不一致！"}`);
           if (!priced) process.exitCode = 1;
+        }
+        if (expected.prevModel) {
+          const prevOk = views[1]?.models.some((row) => row.includes(expected.prevModel))
+            && views[1]?.notices.some((notice) => notice.includes("缺少这个周期的每周记录"))
+            && views[0]?.notices.some((notice) => notice.includes("缺少本周期的每周记录"));
+          console.log(`核对    缺失每周记录的补全周期与提示  ${prevOk ? "通过" : "不一致！"}`);
+          if (!prevOk) process.exitCode = 1;
         }
       }
       const unit = computed.unit === "credits" ? "credits" : "（相对值）";
@@ -1602,8 +1699,8 @@ function report(label, { views, requests, problems, saved, diag }, opts) {
     }
     return;
   }
-  const name = ["reset", "settled", "month", "team", "limited", "shift", "stale", "catchup", "astra"].find((k) => args.has(`--${k}`)) || "";
-  const scenario = { reset: RESET, settled: SETTLED, month: MONTH, team: TEAM, limited: LIMITED, shift: SHIFT, stale: STALE, catchup: CATCHUP, astra: ASTRA }[name] || BASE;
+  const name = ["reset", "settled", "month", "team", "limited", "shift", "stale", "catchup", "astra", "gap"].find((k) => args.has(`--${k}`)) || "";
+  const scenario = { reset: RESET, settled: SETTLED, month: MONTH, team: TEAM, limited: LIMITED, shift: SHIFT, stale: STALE, catchup: CATCHUP, astra: ASTRA, gap: GAP }[name] || BASE;
   const opts = { mobile: args.has("--mobile"), dark: args.has("--dark"), noHistory: args.has("--no-history"), scenario };
   const tag = [opts.mobile ? "mobile" : "desktop", opts.dark ? "dark" : "light", name, opts.noHistory ? "nohistory" : ""]
     .filter(Boolean)

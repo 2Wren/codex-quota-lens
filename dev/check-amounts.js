@@ -8,8 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "../codex-quota-lens.user.js
 const context = vm.createContext({ window: {} });
 const end = source.indexOf("  const STYLE =");
 assert.ok(end > 0, "找不到样式常量前的计算与渲染代码");
-vm.runInContext(source.slice(0, end) + "globalThis.check = { buildTeamDays, buildPersonalDays, buildCycles, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths };})();", context);
-const { buildTeamDays, buildPersonalDays, buildCycles, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths } = context.check;
+vm.runInContext(source.slice(0, end) + "globalThis.check = { buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths };})();", context);
+const { buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths } = context.check;
 const model = (name, input, cached = 0, output = 0) => ({
   model: name, speed: "standard", credits: 0,
   uncached_text_input_tokens: input, cached_text_input_tokens: cached, text_output_tokens: output,
@@ -197,4 +197,82 @@ assert.deepEqual(
   ],
 );
 
-console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退与诊断路径脱敏。");
+// 缺失每周历史记录时（当前周期与中间周期均缺），按 5 小时窗口与 shortRatio 补出周期
+{
+  const mkPeriod = (minutes, s, e, bp, complete, models) => ({
+    window_minutes: minutes,
+    starts_at: s,
+    ends_at: e,
+    used_basis_points: bp,
+    accounting_complete: complete,
+    breakdowns: [
+      { dimension: "model", rows: models.map(([key, basis_points]) => ({ key, basis_points })) },
+      { dimension: "thread_source", rows: [{ key: "user", basis_points: bp }] },
+    ],
+  });
+  const nowGap = Date.parse("2026-12-17T09:00:37.340Z");
+  const weeklyGap = { used_percent: 23, limit_window_seconds: 604800, reset_at: 1797999513 };
+  const rangeGap = { start: Date.parse("2026-12-16T04:18:33.000Z"), end: Date.parse("2026-12-23T04:18:33.000Z"), known: true };
+  const payloadGap = {
+    data_as_of: "2026-12-17T00:00:00Z",
+    boundary_tolerance_seconds: 60,
+    periods: [
+      mkPeriod(10080, "2026-12-06T13:08:45.271Z", "2026-12-12T03:58:59Z", 6198.5, false, [["gpt-6.2-astra", 6198.5]]),
+      mkPeriod(300, "2026-12-07T11:42:21Z", "2026-12-07T16:42:21Z", 39670.4, true, [["gpt-6.2-astra", 39670.4]]),
+      mkPeriod(300, "2026-12-12T04:34:06.592Z", "2026-12-12T09:34:06.592Z", 8403.2, true, [["gpt-6.3-astra", 8403.2]]),
+      mkPeriod(300, "2026-12-15T07:53:46.960Z", "2026-12-15T12:53:46.960Z", 1976.8, true, [["gpt-6.3-astra", 1976.8]]),
+      mkPeriod(300, "2026-12-16T04:18:10.770Z", "2026-12-16T09:18:10.770Z", 1018.1, true, [["gpt-6.3-astra", 891.1], ["gpt-6-2-thinking", 127]]),
+      mkPeriod(300, "2026-12-16T10:32:51.660Z", "2026-12-16T15:32:51.660Z", 5489.8, false, [["gpt-6.3-astra", 5489.8]]),
+    ],
+  };
+  const hGap = parseHistory(payloadGap, weeklyGap, rangeGap, nowGap);
+  const ratioGap = shortToWeekly(hGap, 10080, 300);
+  assert.ok(Math.abs(ratioGap - 0.15625) < 1e-4);
+  const cyclesGap = buildCycles(hGap, weeklyGap, rangeGap, nowGap, 300, ratioGap);
+  assert.equal(cyclesGap.length, 3);
+  assert.equal(cyclesGap[0].current, true);
+  assert.equal(cyclesGap[0].derived, true);
+  assert.equal(cyclesGap[0].incomplete, true);
+  close(cyclesGap[0].settled, (1018.1 + 5489.8) * ratioGap / 10000);
+  assert.equal(cyclesGap[1].current, false);
+  assert.equal(cyclesGap[1].derived, true);
+  assert.equal(cyclesGap[1].cut, true);
+  assert.equal(cyclesGap[1].incomplete, false);
+  assert.equal(cyclesGap[1].start, Date.parse("2026-12-12T04:34:06.592Z"));
+  assert.equal(cyclesGap[1].end, Date.parse("2026-12-16T04:18:10.770Z"));
+  close(cyclesGap[1].settled, (8403.2 + 1976.8) * ratioGap / 10000);
+  assert.equal(cyclesGap[2].derived, false);
+
+  // 缺 shortRatio 时不凭空补算，且 estimateQuota 不因单个周期缺 settled 而失效
+  const cyclesNoRatio = buildCycles(hGap, weeklyGap, rangeGap, nowGap, 300, NaN);
+  assert.equal(cyclesNoRatio.length, 2);
+  assert.ok(Number.isNaN(cyclesNoRatio[0].settled));
+  const qDays = buildPersonalDays(
+    [{ date: "2026-12-07", totals: { credits: 728, uncached_text_input_tokens: 1000, cached_text_input_tokens: 0, text_output_tokens: 100, text_total_tokens: 1100 } }],
+    [{ date: "2026-12-07", models: [{ model: "gpt-6.2-astra", speed: "standard", credits: 100 }] }],
+  );
+  const qVal = estimateQuota(cyclesNoRatio, qDays, hGap, Date.parse("2026-12-01T00:00:00Z"), nowGap);
+  close(qVal, 100 / 0.61985);
+
+  // 渲染提示与单日唯一归属不误标跨周期
+  const gapDays = buildPersonalDays(
+    [
+      { date: "2026-12-12", totals: { credits: 788.8, uncached_text_input_tokens: 719068, cached_text_input_tokens: 44957440, text_output_tokens: 196605, text_total_tokens: 45873113 } },
+      { date: "2026-12-16", totals: { credits: 387.2, uncached_text_input_tokens: 300000, cached_text_input_tokens: 18000000, text_output_tokens: 59682, text_total_tokens: 18359682 } },
+    ],
+    [
+      { date: "2026-12-12", models: [{ model: "gpt-6.3-astra", speed: "standard", credits: 100 }] },
+      { date: "2026-12-16", models: [{ model: "gpt-6.3-astra", speed: "standard", credits: 49.09 }] },
+    ],
+  );
+  assignDays(cyclesGap, gapDays, hGap, 1000, nowGap);
+  assert.deepEqual(Array.from(cyclesGap[0].days, (d) => `${d.key}:${d.shared}`), ["2026-12-16:false"]);
+  assert.deepEqual(Array.from(cyclesGap[1].days, (d) => `${d.key}:${d.shared}`), ["2026-12-12:false"]);
+  const gapData = { mode: "personal", usage: {}, short: null, history: hGap, now: nowGap, cycles: cyclesGap, quota: 1000, minutes: 10080, shortRatio: ratioGap, days: gapDays };
+  const vCur = buildView(gapData, 0);
+  const vPrev = buildView(gapData, 1);
+  assert.match(renderNotices(vCur), /缺少本周期的每周记录/);
+  assert.match(renderNotices(vPrev), /缺少这个周期的每周记录/);
+}
+
+console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全与诊断路径脱敏。");

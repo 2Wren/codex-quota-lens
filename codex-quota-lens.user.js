@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.10
+// @version      1.11
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
 // @author       Wren, Claude
 // @match        https://chatgpt.com/*
@@ -21,7 +21,7 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.10";
+  const VERSION = "1.11";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
@@ -528,7 +528,8 @@
       })
       .filter((p) => Number.isFinite(p.start) && Number.isFinite(p.end));
 
-    const tolerance = Math.max(600000, n(payload.boundary_tolerance_seconds) * 1000);
+    const boundary = n(payload.boundary_tolerance_seconds) * 1000 || 60000;
+    const tolerance = Math.max(600000, boundary);
     const minutes = windowSeconds(weekly) / 60 || 10080;
     const reset = toMs(weekly?.reset_at || weekly?.resetAt);
     const same = periods.filter((p) => p.minutes === minutes);
@@ -549,7 +550,7 @@
       p.cutAt = Number.isFinite(next) ? next : short ? p.end : NaN;
     });
 
-    return { asOf: Date.parse(payload.data_as_of), periods, current, tolerance };
+    return { asOf: Date.parse(payload.data_as_of), periods, current, tolerance, boundary };
   };
 
   // 周额度正好等于这个周期里各个 5 小时窗口的用量之和乘一个固定比例，按模型拆也一样
@@ -557,11 +558,12 @@
   // 每个周期各算一个，取中位数，以防哪个周期的窗口不全；窗口按开始时刻归属，边界误差用官方的 60 秒
   const shortToWeekly = (history, minutes, shortMinutes) => {
     const periods = history?.periods || [];
+    const boundary = history?.boundary || 60000;
     const ratios = periods
       .filter((w) => w.minutes === minutes && w.used >= 0.05)
       .map((w) => {
         const end = Number.isFinite(w.cutAt) ? w.cutAt : w.end;
-        const used = sum(periods.filter((p) => p.minutes === shortMinutes && p.start >= w.start - 60000 && p.start < end), (p) => p.used);
+        const used = sum(periods.filter((p) => p.minutes === shortMinutes && p.start >= w.start - boundary && p.start < end), (p) => p.used);
         return used > EPS ? w.used / used : NaN;
       })
       // 比 1 大说明这个周期的窗口缺了
@@ -574,15 +576,52 @@
   const clampTo = (v, lo, hi) => Math.min(hi, Math.max(lo, n(v)));
   const dayOf = (ms) => utcDayStart(utcDateKey(ms));
 
+  const aggregateShort = (windows, shortRatio) => {
+    const dims = new Map();
+    windows.forEach((p) => {
+      Object.entries(p.breakdowns || {}).forEach(([dim, rows]) => {
+        const map = dims.get(dim) || new Map();
+        rows.forEach((r) => {
+          const k = dim === "model" ? modelName(r.key) : r.key;
+          map.set(k, (map.get(k) || 0) + r.ratio * shortRatio);
+        });
+        dims.set(dim, map);
+      });
+    });
+    const breakdowns = {};
+    dims.forEach((map, dim) => {
+      breakdowns[dim] = [...map.entries()]
+        .map(([key, ratio]) => ({ key, ratio }))
+        .sort((a, b) => b.ratio - a.ratio);
+    });
+    return {
+      used: sum(windows, (p) => p.used) * shortRatio,
+      complete: windows.every((p) => p.complete),
+      breakdowns,
+    };
+  };
+
   // 周期列表：当前周期来自 wham，过去的来自官网历史里的每周窗口；被提前重置截断的，按重置时刻结束
-  const buildCycles = (history, weekly, range, now) => {
+  const buildCycles = (history, weekly, range, now, shortMinutes = 300, shortRatio = NaN) => {
     const minutes = windowSeconds(weekly) / 60 || 10080;
+    const weekMs = minutes * 60000;
     const asOf = history?.asOf;
+    const boundary = history?.boundary || 60000;
+    const tolerance = history?.tolerance || 600000;
     const current = history?.current || null;
-    const official = Boolean(current) || (Boolean(history) && Number.isFinite(asOf) && range.start >= asOf);
+    const shorts = (history?.periods || [])
+      .filter((p) => p.minutes === shortMinutes && p.used > EPS)
+      .sort((a, b) => a.start - b.start);
+    const canDerive = Boolean(history) && Number.isFinite(shortRatio) && shortRatio > 0;
+    const curShorts = !current && canDerive && range.known && Number.isFinite(asOf) && range.start < asOf
+      ? shorts.filter((p) => p.start >= range.start - boundary && p.start < range.end)
+      : [];
+    const curDerived = curShorts.length ? aggregateShort(curShorts, shortRatio) : null;
+    const curSource = current || curDerived;
+    const official = Boolean(curSource) || (Boolean(history) && Number.isFinite(asOf) && range.start >= asOf);
     // wham 的 used_percent 是整数，可能比已结算还少零点几；差得更多说明周期对错了，照原样显示
     const percent = firstPositive(weekly?.used_percent, weekly?.usedPercent) || usedRatio(weekly) * 100;
-    const behind = current ? current.used * 100 - percent : 0;
+    const behind = curSource ? curSource.used * 100 - percent : 0;
     const rounded = behind > 0 && behind < 1;
     const cycles = [
       {
@@ -591,16 +630,17 @@
         end: range.end,
         until: Math.min(range.end, now),
         known: range.known,
-        settled: current ? current.used : official ? 0 : NaN,
-        incomplete: current?.complete === false,
-        breakdowns: current?.breakdowns || {},
+        settled: curSource ? curSource.used : official ? 0 : NaN,
+        incomplete: curSource?.complete === false,
+        breakdowns: curSource?.breakdowns || {},
         cut: false,
-        live: rounded ? current.used : usedRatio(weekly),
-        livePercent: rounded ? current.used * 100 : percent,
+        derived: Boolean(curDerived),
+        live: rounded ? curSource.used : usedRatio(weekly),
+        livePercent: rounded ? curSource.used * 100 : percent,
       },
     ];
     (history?.periods || [])
-      .filter((p) => p.minutes === minutes && p !== current && p.start < range.start - history.tolerance)
+      .filter((p) => p.minutes === minutes && p !== current && p.start < range.start - tolerance)
       .forEach((p) => {
         const end = Number.isFinite(p.cutAt) ? p.cutAt : p.end;
         cycles.push({
@@ -613,9 +653,62 @@
           incomplete: p.complete === false,
           breakdowns: p.breakdowns,
           cut: Number.isFinite(p.cutAt),
+          derived: false,
           live: p.used,
         });
       });
+    // 官网历史偶尔会漏掉整个每周窗口（Team 11/2 缺过 10/15–10/20，Plus 12/17 缺了 12/12 与 12/16），
+    // 但 5 小时窗口都在；已知周期之间若有未被覆盖的 5 小时窗口，按固定比例补出缺失周期
+    if (canDerive) {
+      const known = cycles.filter((c) => c.known).sort((a, b) => a.start - b.start);
+      for (let i = 0; i + 1 < known.length; i += 1) {
+        const prev = known[i];
+        const next = known[i + 1];
+        if (prev.end >= next.start - boundary) continue;
+        const orphans = shorts.filter((p) => p.start >= prev.end && p.start < next.start - boundary);
+        if (!orphans.length) continue;
+        const groups = [];
+        orphans.forEach((p) => {
+          const g = groups[groups.length - 1];
+          const tail = g?.[g.length - 1];
+          if (!g || Number.isFinite(tail.cutAt) || p.start >= g[0].start + weekMs - boundary) {
+            groups.push([p]);
+          } else {
+            g.push(p);
+          }
+        });
+        const nextFirst = shorts.find((p) => p.start >= next.start - boundary && p.start < next.end);
+        const nextBound = nextFirst ? Math.min(next.start, nextFirst.start) : next.start;
+        groups.forEach((g, k) => {
+          const start = g[0].start;
+          const last = g[g.length - 1];
+          const naturalEnd = start + weekMs;
+          const bound = k + 1 < groups.length ? groups[k + 1][0].start : nextBound;
+          const end = Number.isFinite(last.cutAt)
+            ? last.cutAt
+            : naturalEnd <= bound + tolerance
+              ? naturalEnd
+              : bound;
+          const cut = Number.isFinite(last.cutAt)
+            ? end < naturalEnd - tolerance
+            : naturalEnd > bound + tolerance;
+          const agg = aggregateShort(g, shortRatio);
+          cycles.push({
+            current: false,
+            start,
+            end,
+            until: Math.min(end, now),
+            known: true,
+            settled: agg.used,
+            incomplete: !agg.complete,
+            breakdowns: agg.breakdowns,
+            cut,
+            derived: true,
+            live: agg.used,
+          });
+        });
+      }
+    }
     return cycles.sort((a, b) => b.start - a.start);
   };
 
@@ -691,8 +784,8 @@
   const estimateQuota = (cycles, days, history, firstTs, now) => {
     const asOf = history?.asOf;
     if (!Number.isFinite(asOf)) return NaN;
-    const covered = cycles.filter((c) => c.start >= firstTs).sort((x, y) => y.start - x.start);
-    if (!covered.length || covered.some((c) => !Number.isFinite(c.settled))) return NaN;
+    const covered = cycles.filter((c) => c.start >= firstTs && Number.isFinite(c.settled)).sort((x, y) => y.start - x.start);
+    if (!covered.length) return NaN;
     let used = 0;
     const set = covered.filter((c) => {
       if (used >= QUOTA_SAMPLE) return false;
@@ -768,6 +861,13 @@
         };
         if (owners.length === 1 && shares.lost < 0.005) {
           keep(d, 0);
+          return;
+        }
+        const sole = shares.by === "5h" && shares.lost < 0.005
+          ? shares.shares.findIndex((s) => s > 1 - 1e-6)
+          : -1;
+        if (sole >= 0 && d.models.every((m) => (shares.model(m.model)?.shares[sole] ?? 1) > 1 - 1e-6)) {
+          keep(d, sole);
           return;
         }
         const b = owners[owners.length - 1];
@@ -982,7 +1082,7 @@
 
     return {
       mode, range, now, live, livePercent, settled, hasSettled, pending, asOf,
-      current: c.current, cut: c.cut, partial: c.partial, incomplete: c.incomplete, estimated: estimated > 0.0005, estOverflow, atLeast,
+      current: c.current, cut: c.cut, derived: Boolean(c.derived), partial: c.partial, incomplete: c.incomplete, estimated: estimated > 0.0005, estOverflow, atLeast,
       nav: { index, count: cycles.length },
       models, colorOf, days, quotaApprox,
       quotaTotal: quotaApprox ? base : settled,
@@ -1011,14 +1111,15 @@
     const params = new URLSearchParams({ start_date: utcDateKey(firstTs), end_date: utcDateKey(now), group_by: "day" });
     const [daily, historyPayload] = await Promise.all([loadDaily(params), loadHistory()]);
     const history = parseHistory(historyPayload, weekly, range, now);
-    const cycles = buildCycles(history, weekly, range, now);
+    const minutes = windowSeconds(weekly) / 60 || 10080;
+    const shortMinutes = windowSeconds(short) / 60 || 300;
+    const shortRatio = shortToWeekly(history, minutes, shortMinutes);
+    const cycles = buildCycles(history, weekly, range, now, shortMinutes, shortRatio);
     const quota = estimateQuota(cycles, daily.days, history, firstTs, now);
     assignDays(cycles, daily.days, history, quota, now);
     cycles.forEach((c) => {
       c.partial = c.start < firstTs;
     });
-    const minutes = windowSeconds(weekly) / 60 || 10080;
-    const shortRatio = short ? shortToWeekly(history, minutes, windowSeconds(short) / 60) : NaN;
     return { mode: daily.mode, usage, weekly, short, history, now, cycles, quota, shortRatio, days: daily.days, minutes };
   }
 
@@ -1198,6 +1299,13 @@
 
   const renderNotices = (v) => {
     const notes = [];
+    if (v.derived) {
+      notes.push(
+        v.current
+          ? "官网历史缺少本周期的每周记录，已结算额度与各模型占比由 5 小时窗口汇总。"
+          : "官网历史缺少这个周期的每周记录，起止时间、已结算额度与各模型占比由 5 小时窗口汇总。",
+      );
+    }
     if (v.incomplete) notes.push("官网提示部分用量不可用，此周期的数据可能不完整，已结算额度与整周推算可能受影响。");
     if (!v.hasSettled) {
       notes.push("没读到官网的已结算数据，各模型占比按实时比例近似（标 ≈），整周推算会偏低。可以在页面底部导出诊断信息排查。");
@@ -1569,6 +1677,7 @@
               settled: round(c.settled * 100, 100),
               current: c.current,
               cut: c.cut,
+              derived: Boolean(c.derived),
               partial: Boolean(c.partial),
               amount: amount(sum(c.days, unitsOf)),
               days: c.days.map((d) => `${d.key}${d.shared ? ` ${d.splitBy} ${amount(unitsOf(d))}` : ""}`),
