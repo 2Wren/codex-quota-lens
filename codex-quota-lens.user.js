@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.11
+// @version      1.12
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
 // @author       Wren, Claude
 // @match        https://chatgpt.com/*
@@ -21,7 +21,7 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.11";
+  const VERSION = "1.12";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
@@ -99,7 +99,8 @@
   const fmtTokens = (v) => fmtTokensAs(v, tokenUnit(v));
   const fmtUsd = (v) => `$${n(v).toFixed(2)}`;
   const fmtPct = (ratio) => {
-    const p = n(ratio) * 100;
+    if (!Number.isFinite(ratio)) return "—";
+    const p = ratio * 100;
     if (p > 0 && p < 0.1) return "<0.1%";
     return `${p.toFixed(1)}%`;
   };
@@ -521,7 +522,8 @@
           minutes: n(p?.window_minutes),
           start: Date.parse(p?.starts_at),
           end: Date.parse(p?.ends_at),
-          used: n(p?.used_basis_points) / 10000,
+          // 官网有时只返回窗口起止时间，null 表示用量未知，数字 0 才是零用量。
+          used: p?.used_basis_points == null ? NaN : n(p.used_basis_points) / 10000,
           complete: Boolean(p?.accounting_complete),
           breakdowns,
         };
@@ -550,20 +552,29 @@
       p.cutAt = Number.isFinite(next) ? next : short ? p.end : NaN;
     });
 
-    return { asOf: Date.parse(payload.data_as_of), periods, current, tolerance, boundary };
+    return { asOf: Date.parse(payload.data_as_of), coverageStart: Date.parse(payload.coverage_start), periods, current, tolerance, boundary };
   };
 
-  // 周额度正好等于这个周期里各个 5 小时窗口的用量之和乘一个固定比例，按模型拆也一样
+  // 有窗口明确缺失用量时，不能把其余窗口当作整周合计，也不能用它们反推换算比例。
+  const activeShortsIn = (history, shortMinutes, start, end) => {
+    const boundary = history.boundary || 60000;
+    if (Number.isFinite(history.coverageStart) && start < history.coverageStart - boundary) return [];
+    const from = start - boundary;
+    const until = Number.isFinite(history.asOf) ? Math.min(end, history.asOf) : end;
+    const windows = history.periods.filter((p) => p.minutes === shortMinutes && p.start >= from && p.start < until);
+    return windows.some((p) => !Number.isFinite(p.used)) ? [] : windows.filter((p) => p.used > EPS);
+  };
+
+  // 没有跨周的 5 小时窗口时，周额度等于各个窗口的用量之和乘一个固定比例，按模型拆也一样
   // （Plus、Team 实测都是 1/6.4，也就是用满一个 5 小时窗口 = 周额度的 15.625%）。
   // 每个周期各算一个，取中位数，以防哪个周期的窗口不全；窗口按开始时刻归属，边界误差用官方的 60 秒
   const shortToWeekly = (history, minutes, shortMinutes) => {
     const periods = history?.periods || [];
-    const boundary = history?.boundary || 60000;
     const ratios = periods
       .filter((w) => w.minutes === minutes && w.used >= 0.05)
       .map((w) => {
         const end = Number.isFinite(w.cutAt) ? w.cutAt : w.end;
-        const used = sum(periods.filter((p) => p.minutes === shortMinutes && p.start >= w.start - boundary && p.start < end), (p) => p.used);
+        const used = sum(activeShortsIn(history, shortMinutes, w.start, end), (p) => p.used);
         return used > EPS ? w.used / used : NaN;
       })
       // 比 1 大说明这个周期的窗口缺了
@@ -609,19 +620,29 @@
     const boundary = history?.boundary || 60000;
     const tolerance = history?.tolerance || 600000;
     const current = history?.current || null;
-    const shorts = (history?.periods || [])
-      .filter((p) => p.minutes === shortMinutes && p.used > EPS)
-      .sort((a, b) => a.start - b.start);
-    const canDerive = Boolean(history) && Number.isFinite(shortRatio) && shortRatio > 0;
-    const curShorts = !current && canDerive && range.known && Number.isFinite(asOf) && range.start < asOf
-      ? shorts.filter((p) => p.start >= range.start - boundary && p.start < range.end)
-      : [];
-    const curDerived = curShorts.length ? aggregateShort(curShorts, shortRatio) : null;
-    const curSource = current || curDerived;
-    const official = Boolean(curSource) || (Boolean(history) && Number.isFinite(asOf) && range.start >= asOf);
+    const canDerive = Number.isFinite(asOf) && Number.isFinite(shortRatio) && shortRatio > 0;
+    // 周记录只有起止时间时，沿用它的重置边界，只从 5 小时窗口补用量与明细。
+    const settlement = (period, start, end, known = true) => {
+      const missing = !Number.isFinite(period?.used);
+      let derived = null;
+      if (missing && canDerive && known && start < asOf) {
+        const windows = activeShortsIn(history, shortMinutes, start, end);
+        if (windows.length) derived = aggregateShort(windows, shortRatio);
+      }
+      const source = derived || period;
+      const beforeStart = Number.isFinite(asOf) && start >= asOf;
+      return {
+        settled: source?.used ?? (beforeStart ? 0 : NaN),
+        incomplete: period?.complete === false || derived?.complete === false,
+        breakdowns: source?.breakdowns || {},
+        derived: Boolean(derived),
+        missingWeeklyUsage: Boolean(period) && missing,
+      };
+    };
+    const cur = settlement(current, range.start, range.end, range.known);
     // wham 的 used_percent 是整数，可能比已结算还少零点几；差得更多说明周期对错了，照原样显示
     const percent = firstPositive(weekly?.used_percent, weekly?.usedPercent) || usedRatio(weekly) * 100;
-    const behind = curSource ? curSource.used * 100 - percent : 0;
+    const behind = cur.settled * 100 - percent;
     const rounded = behind > 0 && behind < 1;
     const cycles = [
       {
@@ -630,36 +651,34 @@
         end: range.end,
         until: Math.min(range.end, now),
         known: range.known,
-        settled: curSource ? curSource.used : official ? 0 : NaN,
-        incomplete: curSource?.complete === false,
-        breakdowns: curSource?.breakdowns || {},
+        ...cur,
         cut: false,
-        derived: Boolean(curDerived),
-        live: rounded ? curSource.used : usedRatio(weekly),
-        livePercent: rounded ? curSource.used * 100 : percent,
+        live: rounded ? cur.settled : usedRatio(weekly),
+        livePercent: rounded ? cur.settled * 100 : percent,
       },
     ];
     (history?.periods || [])
       .filter((p) => p.minutes === minutes && p !== current && p.start < range.start - tolerance)
       .forEach((p) => {
         const end = Number.isFinite(p.cutAt) ? p.cutAt : p.end;
+        const past = settlement(p, p.start, end);
         cycles.push({
           current: false,
           start: p.start,
           end,
           until: Math.min(end, now),
           known: true,
-          settled: p.used,
-          incomplete: p.complete === false,
-          breakdowns: p.breakdowns,
+          ...past,
           cut: Number.isFinite(p.cutAt),
-          derived: false,
-          live: p.used,
+          live: past.settled,
         });
       });
     // 官网历史偶尔会漏掉整个每周窗口（Team 11/2 缺过 10/15–10/20，Plus 12/17 缺了 12/12 与 12/16），
     // 但 5 小时窗口都在；已知周期之间若有未被覆盖的 5 小时窗口，按固定比例补出缺失周期
     if (canDerive) {
+      const shorts = history.periods
+        .filter((p) => p.minutes === shortMinutes && p.start < asOf && (p.used > EPS || !Number.isFinite(p.used)))
+        .sort((a, b) => a.start - b.start);
       const known = cycles.filter((c) => c.known).sort((a, b) => a.start - b.start);
       for (let i = 0; i + 1 < known.length; i += 1) {
         const prev = known[i];
@@ -680,6 +699,7 @@
         const nextFirst = shorts.find((p) => p.start >= next.start - boundary && p.start < next.end);
         const nextBound = nextFirst ? Math.min(next.start, nextFirst.start) : next.start;
         groups.forEach((g, k) => {
+          if (g.some((p) => !Number.isFinite(p.used))) return;
           const start = g[0].start;
           const last = g[g.length - 1];
           const naturalEnd = start + weekMs;
@@ -716,7 +736,7 @@
   // 官网给了每个窗口用了多少、各模型各多少，按窗口落在一段时间里的时长比例摊进去，就能估出这段时间的用量。
   // 窗口的用量只结算到 data_as_of，所以窗口按那一刻截止
   const usageIn = (history, lo, hi, keep = () => true) => {
-    const out = { all: 0, models: new Map() };
+    const out = { all: 0, models: new Map(), duration: 0, missing: false };
     const asOf = Number.isFinite(history?.asOf) ? history.asOf : Infinity;
     (history?.periods || [])
       .filter((p) => p.minutes > 0 && p.minutes < 1440 && keep(p))
@@ -724,6 +744,11 @@
         const end = Math.min(Number.isFinite(p.cutAt) ? p.cutAt : p.end, asOf);
         const overlap = Math.min(end, hi) - Math.max(p.start, lo);
         if (end <= p.start || overlap <= 0) return;
+        if (p.used > EPS || !Number.isFinite(p.used)) out.duration += overlap;
+        if (!Number.isFinite(p.used)) {
+          out.missing = true;
+          return;
+        }
         const f = overlap / (end - p.start);
         out.all += p.used * f;
         asArray(p.breakdowns?.model).forEach((r) => {
@@ -751,6 +776,12 @@
       );
       const head = usageIn(history, ts, lead);
       const tail = usageIn(history, end, hi, (p) => p.start >= end);
+      // 有空值时退回按窗口时长拆，仍要扣掉不属于任何已知周期的部分。
+      if (head.missing || tail.missing || parts.some((u) => u.missing)) {
+        const outside = head.duration + tail.duration;
+        const duration = sum(parts, (u) => u.duration) + outside;
+        return { by: "time", shares: parts.map((u) => u.duration / duration), lost: outside / duration, model: () => null };
+      }
       const lost = (m) => (m ? (head.models.get(m) || 0) + (tail.models.get(m) || 0) : head.all + tail.all);
       const total = sum(parts, (u) => u.all) + lost();
       if (total > EPS) {
@@ -951,10 +982,10 @@
     if (!c.current && hasSettled && Number.isFinite(asOf)) {
       for (let ts = dayOf(Math.max(asOf, c.start)); ts + 60000 < c.until; ts += DAY_MS) atLeast ||= !dailyDays.has(ts);
     }
-    const live = c.current ? c.live : Math.max(0, n(settled)) + estimated;
+    const live = c.current ? c.live : Math.max(0, settled) + estimated;
     const livePercent = c.current ? c.livePercent : live * 100;
     const pending = c.current ? (hasSettled ? Math.max(0, live - settled) : 0) : estimated;
-    const canSplitAmounts = hasSettled && Number.isFinite(asOf);
+    const canSplitAmounts = Number.isFinite(asOf);
     const settledDays = days.filter((d) => !Number.isFinite(asOf) || d.ts < asOf);
     const unsettledDays = days.filter((d) => Number.isFinite(asOf) && d.ts >= asOf);
     const amountParts = canSplitAmounts
@@ -969,7 +1000,7 @@
     models.forEach((m) => {
       m.share = totalCredits > EPS ? m.credits / totalCredits : 0;
       m.quota = NaN;
-      m.approx = true;
+      m.approx = Number.isFinite(live);
     });
 
     const officialModels = asArray(c.breakdowns?.model);
@@ -1003,7 +1034,7 @@
       });
     }
     // 新周期还没结算过时已结算是 0，先按实时比例近似
-    const quotaApprox = !officialModels.length;
+    const quotaApprox = !officialModels.length && Number.isFinite(live);
     const base = hasSettled && settled > EPS ? settled : live;
     models.forEach((m) => {
       if (!Number.isFinite(m.quota)) m.quota = m.share * base;
@@ -1078,11 +1109,22 @@
 
     const tolerance = history?.tolerance || 0;
     const periods = (history?.periods || []).filter((p) => p.minutes !== minutes && p.start >= c.start - tolerance && p.start < c.until);
+    // 周期自然结束时 5 小时窗口可能仍在计时，跨到下一期的部分没有独立用量。
+    const boundary = history?.boundary || 60000;
+    const nextStart = cycles[index - 1]?.start ?? Infinity;
+    const shortMinutes = windowSeconds(short) / 60 || 300;
+    const crossesWeek = c.derived && history.periods.some((p) => {
+      if (p.minutes !== shortMinutes || !(p.used > EPS)) return false;
+      const end = Math.min(Number.isFinite(p.cutAt) ? p.cutAt : p.end, asOf);
+      return (p.start < c.start - boundary && end > c.start + boundary)
+        || (p.start < c.end && end > nextStart + boundary);
+    });
     const unknownModels = [...new Set(models.filter((m) => m.unknownPricing).map((m) => m.model))];
 
     return {
       mode, range, now, live, livePercent, settled, hasSettled, pending, asOf,
-      current: c.current, cut: c.cut, derived: Boolean(c.derived), partial: c.partial, incomplete: c.incomplete, estimated: estimated > 0.0005, estOverflow, atLeast,
+      current: c.current, cut: c.cut, derived: Boolean(c.derived), missingWeeklyUsage: c.missingWeeklyUsage, crossesWeek,
+      partial: c.partial, incomplete: c.incomplete, estimated: estimated > 0.0005, estOverflow, atLeast,
       nav: { index, count: cycles.length },
       models, colorOf, days, quotaApprox,
       quotaTotal: quotaApprox ? base : settled,
@@ -1199,6 +1241,17 @@
   };
 
   const renderHero = (v) => {
+    if (!v.current && !v.hasSettled) {
+      return `<section class="ql-hero">
+        <div class="ql-top">
+          <div class="ql-num">—</div>
+          <div class="ql-top-text">
+            <p class="ql-lead">这个周期的用量未知</p>
+            <p class="ql-pace">${paceSentence(v)}</p>
+          </div>
+        </div>
+      </section>`;
+    }
     let segments = "";
     if (v.hasSettled) {
       const groups = [...v.colorOf.keys()]
@@ -1299,16 +1352,21 @@
 
   const renderNotices = (v) => {
     const notes = [];
-    if (v.derived) {
+    if (v.derived && v.missingWeeklyUsage) {
+      notes.push("官网周记录只有起止时间，已结算额度与各模型占比由 5 小时窗口汇总。");
+    } else if (v.derived) {
       notes.push(
         v.current
           ? "官网历史缺少本周期的每周记录，已结算额度与各模型占比由 5 小时窗口汇总。"
           : "官网历史缺少这个周期的每周记录，起止时间、已结算额度与各模型占比由 5 小时窗口汇总。",
       );
     }
+    if (v.crossesWeek) notes.push("有 5 小时窗口跨了两个周期，按窗口开始时间归属，补算的额度可能有偏差。");
     if (v.incomplete) notes.push("官网提示部分用量不可用，此周期的数据可能不完整，已结算额度与整周推算可能受影响。");
     if (!v.hasSettled) {
-      notes.push("没读到官网的已结算数据，各模型占比按实时比例近似（标 ≈），整周推算会偏低。可以在页面底部导出诊断信息排查。");
+      notes.push(v.current
+        ? "没读到官网的已结算数据，各模型占比按实时比例近似（标 ≈），整周推算会偏低。可以在页面底部导出诊断信息排查。"
+        : "官网没有提供这个周期的周用量，现有的 5 小时窗口也不足以补算。");
     }
     if (v.current && v.hasSettled && v.settled <= EPS && v.models.length) {
       notes.push("本周期官网还没结算过，各模型占比先按实时比例近似（标 ≈）。");
@@ -1642,7 +1700,7 @@
         // 历史里窗口很多，抽样会漏掉每周窗口，单独列出来
         if (path.includes("plan_limit_history")) {
           sample.periodCount = asArray(body?.periods).length;
-          const bp = (v) => Math.round(n(v) * 10) / 10;
+          const bp = (v) => v == null ? null : Math.round(n(v) * 10) / 10;
           const models = (p) =>
             Object.fromEntries(
               asArray(asArray(p?.breakdowns).find((b) => b?.dimension === "model")?.rows).map((r) => [modelName(r?.key), bp(r?.basis_points)]),

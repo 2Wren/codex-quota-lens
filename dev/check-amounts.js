@@ -197,19 +197,20 @@ assert.deepEqual(
   ],
 );
 
+const mkPeriod = (minutes, s, e, bp, complete, models = [["gpt-6.3-astra", bp]]) => ({
+  window_minutes: minutes,
+  starts_at: s,
+  ends_at: e,
+  used_basis_points: bp,
+  accounting_complete: complete,
+  breakdowns: bp == null ? null : [
+    { dimension: "model", rows: models.map(([key, basis_points]) => ({ key, basis_points })) },
+    { dimension: "thread_source", rows: [{ key: "user", basis_points: bp }] },
+  ],
+});
+
 // 缺失每周历史记录时（当前周期与中间周期均缺），按 5 小时窗口与 shortRatio 补出周期
 {
-  const mkPeriod = (minutes, s, e, bp, complete, models) => ({
-    window_minutes: minutes,
-    starts_at: s,
-    ends_at: e,
-    used_basis_points: bp,
-    accounting_complete: complete,
-    breakdowns: [
-      { dimension: "model", rows: models.map(([key, basis_points]) => ({ key, basis_points })) },
-      { dimension: "thread_source", rows: [{ key: "user", basis_points: bp }] },
-    ],
-  });
   const nowGap = Date.parse("2026-12-17T09:00:37.340Z");
   const weeklyGap = { used_percent: 23, limit_window_seconds: 604800, reset_at: 1797999513 };
   const rangeGap = { start: Date.parse("2026-12-16T04:18:33.000Z"), end: Date.parse("2026-12-23T04:18:33.000Z"), known: true };
@@ -275,4 +276,102 @@ assert.deepEqual(
   assert.match(renderNotices(vPrev), /缺少这个周期的每周记录/);
 }
 
-console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全与诊断路径脱敏。");
+// 周记录有时间却没有用量。构造 0.2 的换算比例，并让新周期首个窗口恰好在旧周期结束时开始。
+{
+  const now = Date.parse("2026-12-19T06:00:00Z");
+  const range = { start: Date.parse("2026-12-18T12:00:23Z"), end: Date.parse("2026-12-25T12:00:23Z"), known: true };
+  const weekly = { used_percent: 31, limit_window_seconds: 604800, reset_at: range.end / 1000 };
+  const anchor = [
+    mkPeriod(10080, "2026-12-05T00:00:00Z", "2026-12-12T00:00:00Z", 1000, true),
+    mkPeriod(300, "2026-12-05T00:00:00Z", "2026-12-05T05:00:00Z", 5000, true),
+  ];
+  const past = mkPeriod(10080, "2026-12-12T02:00:00Z", "2026-12-18T12:00:00Z", null, false);
+  const current = mkPeriod(10080, "2026-12-18T12:00:00Z", "2026-12-25T12:00:00Z", 3150, false);
+  const shorts = [
+    mkPeriod(300, "2026-12-12T06:00:00Z", "2026-12-12T11:00:00Z", 2000, true),
+    mkPeriod(300, "2026-12-18T09:00:00Z", "2026-12-18T12:00:00Z", 3000, true, [["gpt-6.3-astra", 2900], ["gpt-6-2-chat-thinking", 100]]),
+    mkPeriod(300, "2026-12-18T12:00:00Z", "2026-12-18T17:00:00Z", 9000, true),
+    mkPeriod(300, "2026-12-19T00:00:00Z", "2026-12-19T05:00:00Z", 9000, true),
+  ];
+  const empty = mkPeriod(300, "2026-12-18T17:00:00Z", "2026-12-18T22:00:00Z", null, false);
+  const parse = (periods, coverage_start) => parseHistory({ periods, coverage_start, data_as_of: "2026-12-19T00:00:00Z" }, weekly, range, now);
+  const history = parse([...anchor, past, current, ...shorts, empty]);
+  const ratio = shortToWeekly(history, 10080, 300);
+  close(ratio, 0.2);
+  assert.ok(Number.isNaN(shortToWeekly(parse([past, current, ...shorts, empty]), 10080, 300)));
+  const cycles = buildCycles(history, weekly, range, now, 300, ratio);
+  assert.equal(cycles.length, 3);
+  assert.equal(cycles[0].derived, false);
+  close(cycles[0].settled, 0.315);
+  close(cycles[0].live, 0.315);
+  assert.equal(cycles[1].start, Date.parse(past.starts_at));
+  assert.equal(cycles[1].end, Date.parse(past.ends_at));
+  assert.equal(cycles[1].cut, true);
+  assert.equal(cycles[1].derived, true);
+  assert.equal(cycles[1].incomplete, true);
+  close(cycles[1].settled, 0.1);
+  close(cycles[1].breakdowns.model[0].ratio, 0.098);
+  close(cycles[1].breakdowns.thread_source[0].ratio, 0.1);
+
+  const days = buildTeamDays(
+    [{ date: "2026-12-18", models: [model("gpt-6.3-astra", 1000)] }],
+    [{ date: "2026-12-18", models: [{ model: "gpt-6.3-astra", credits: 20 }] }],
+  );
+  assignDays(cycles, days, history, NaN, now);
+  const dataset = { mode: "team", usage: {}, now, minutes: 10080, history, cycles, days };
+  const previous = buildView(dataset, 1);
+  const live = buildView(dataset, 0);
+  assert.equal(previous.days[0].splitBy, "time");
+  assert.equal(previous.tokens + live.tokens, 1000);
+  assert.equal(previous.tokens, Math.round(1000 * 3 / 13));
+  checkTotals(previous);
+  checkTotals(live);
+  close(previous.models.reduce((total, m) => total + m.quota, 0), previous.settled);
+  assert.match(renderNotices(previous), /周记录只有起止时间/);
+  assert.match(renderNotices(previous), /数据可能不完整/);
+  assert.doesNotMatch(renderNotices(previous), /窗口跨了两个周期/);
+  assert.match(renderWindows(live, {}), /class="ql-val">—</);
+
+  const zero = { ...past, used_basis_points: 0 };
+  const blank = { ...current, used_basis_points: null, breakdowns: null };
+  const other = buildCycles(parse([zero, blank, ...shorts]), weekly, range, now, 300, ratio);
+  assert.equal(other[1].derived, false);
+  assert.equal(other[1].settled, 0);
+  assert.equal(other[0].derived, true);
+  close(other[0].settled, 0.18);
+  close(other[0].live, 0.31);
+
+  const unknown = buildCycles(history, weekly, range, now, 300, NaN);
+  assert.equal(unknown[1].derived, false);
+  assert.ok(Number.isNaN(unknown[1].settled));
+  assignDays(unknown, days, history, NaN, now);
+  const missing = buildView({ ...dataset, cycles: unknown }, 1);
+  checkTotals(missing);
+  assert.equal(missing.tokens, previous.tokens);
+  assert.ok(Number.isNaN(missing.projectedUsd));
+  assert.match(renderHero(missing), /用量未知/);
+  assert.doesNotMatch(renderHero(missing) + renderModels(missing), /NaN|0\.0%|≈—/);
+  assert.match(renderNotices(missing), /不足以补算/);
+  assert.ok(Number.isNaN(buildCycles(parse([blank, ...shorts, empty]), weekly, range, now, 300, ratio)[0].settled));
+
+  // 最早一周只有后半段的短窗口，不能当整周样本或用它们补整周用量。
+  const truncated = parse([...anchor, past, current, ...shorts, empty], "2026-12-13T00:00:00Z");
+  assert.ok(Number.isNaN(shortToWeekly(truncated, 10080, 300)));
+  const partial = buildCycles(truncated, weekly, range, now, 300, ratio);
+  assert.ok(Number.isNaN(partial[1].settled));
+  close(partial[2].settled, 0.1);
+
+  // 旧周期缺失时，重置前那 3 小时仍须扣掉。新周期的空值不能把整天都归给它。
+  const alone = parse([current, ...shorts, empty]);
+  const onlyCurrent = buildCycles(alone, weekly, range, now);
+  assignDays(onlyCurrent, days, alone, NaN, now);
+  assert.equal(onlyCurrent[0].days[0].total, 769);
+
+  const crossing = mkPeriod(300, "2026-12-18T10:00:00Z", "2026-12-18T15:00:00Z", 5000, true);
+  const overlap = parse([past, current, crossing]);
+  const overlapCycles = buildCycles(overlap, weekly, range, now, 300, ratio);
+  assignDays(overlapCycles, days, overlap, NaN, now);
+  assert.match(renderNotices(buildView({ ...dataset, history: overlap, cycles: overlapCycles }, 1)), /窗口跨了两个周期/);
+}
+
+console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径脱敏。");

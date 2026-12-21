@@ -14,6 +14,7 @@
 //   node dev/preview.js --catchup        同一个 Plus 账号（12/11 诊断），结算推进到 12/5，补回中间的重置周期
 //   node dev/preview.js --astra          同一个 Plus 账号（12/13 诊断），新增 6.3 Astra，重置当天尚未结算
 //   node dev/preview.js --gap            同一个 Plus 账号（12/17 诊断），历史缺少 12/12 与 12/16 两个每周窗口，由 5 小时窗口补全
+//   node dev/preview.js --null-usage     12/21 诊断，12/18 的每周窗口和 12/20 的第一个 5 小时窗口用量为空
 //   node dev/preview.js --readme         重新生成 docs/screenshot*.png
 //
 // 默认夹具按 2026-10-31 的真实诊断信息和 v1.1 的 README 截图重建，时钟固定在那一刻（UTC+8 时区）。
@@ -1162,19 +1163,26 @@ const CATCHUP = (() => {
   return scenario;
 })();
 
+const makePeriod = ([start, end, complete, models, sources], minutes) => {
+  const used = models ? Object.values(models).reduce((total, value) => total + value, 0) : null;
+  return {
+    window_minutes: minutes, plan_type: "plus", starts_at: start, ends_at: end,
+    accounting_complete: complete, used_basis_points: used,
+    breakdowns: models ? [
+      { dimension: "model", rows: rows(Object.entries(models)) },
+      { dimension: "thread_source", rows: rows(Object.entries(sources || { user: used })) },
+    ] : null,
+  };
+};
+
+const syntheticCounts = (date, abs, tok) => {
+  const input = Math.round(tok * 0.04);
+  const output = Math.round(tok * 0.003);
+  return counts(date, abs, input, tok - input - output, output);
+};
+
 const ASTRA = (() => {
   const now = Date.parse("2026-12-13T06:25:22.420Z");
-  const makePeriod = ([start, end, complete, models], minutes) => {
-    const used = Object.values(models).reduce((total, value) => total + value, 0);
-    return {
-      window_minutes: minutes, plan_type: "plus", starts_at: start, ends_at: end,
-      accounting_complete: complete, used_basis_points: used,
-      breakdowns: [
-        { dimension: "model", rows: rows(Object.entries(models)) },
-        { dimension: "thread_source", rows: rows([["user", used]]) },
-      ],
-    };
-  };
   const short = [
     ["2026-12-11T04:12:01.601000Z", "2026-12-11T09:12:01.601000Z", true, { "gpt-5.6-luna": 0.6363408, "gpt-6.2-astra": 471.96352, "gpt-6.2-sol": 67.59326 }],
     ["2026-12-10T08:49:02.556000Z", "2026-12-10T13:49:02.556000Z", true, { "gpt-5.6-luna": 0.2549448, "gpt-6.2-sol": 1484.033152 }],
@@ -1233,9 +1241,6 @@ const ASTRA = (() => {
     ["2026-12-11", { "gpt-6.2-astra": 0.93, "gpt-6.2-sol": 0.17 }],
     ["2026-12-12", { "gpt-6.3-astra": 100 }],
   ];
-  const totalTokens = 45873113;
-  const input = Math.round(totalTokens * 0.04);
-  const output = Math.round(totalTokens * 0.003);
   return {
     now,
     usage: () => ({
@@ -1248,7 +1253,7 @@ const ASTRA = (() => {
     }),
     history: () => history,
     breakdown: daily.map(([date, models]) => day(date, { "gpt-6.3-astra": 0, "gpt-5.6-luna": 0, ...models })),
-    totals: [...CATCHUP.totals, counts("2026-12-12", 788.8, input, totalTokens - input - output, output)],
+    totals: [...CATCHUP.totals, syntheticCounts("2026-12-12", 788.8, 45873113)],
     expectedComputed: {
       per100: 1176, shortRatio: 0.15625, live: 0.27, previousEstimated: true, cutThrough: 5, partialFrom: 8,
       settled: [0, 61.98, 89.5, 34, 38.6, 52.06, 97.9, 87.11, 100.27],
@@ -1263,17 +1268,6 @@ const ASTRA = (() => {
 // 12/06 的结束时间已缩到 12/12 03:58:59Z，但 12/12 与 12/16 两个每周窗口缺失，5 小时窗口全部存在。
 const GAP = (() => {
   const now = Date.parse("2026-12-17T09:00:37.340Z");
-  const makeShort = ([start, end, complete, models, sources]) => {
-    const used = Object.values(models).reduce((total, value) => total + value, 0);
-    return {
-      window_minutes: 300, plan_type: "plus", starts_at: start, ends_at: end,
-      accounting_complete: complete, used_basis_points: used,
-      breakdowns: [
-        { dimension: "model", rows: rows(Object.entries(models)) },
-        { dimension: "thread_source", rows: rows(Object.entries(sources)) },
-      ],
-    };
-  };
   const recentShort = [
     ["2026-12-16T15:34:52.292000Z", "2026-12-16T20:34:52.292000Z", true, { "gpt-5.6-luna": 0.2544564, "gpt-6.3-astra": 1483.106028 }, { thread_title: 0.2544564, user: 1483.106028 }],
     ["2026-12-16T10:32:51.660000Z", "2026-12-16T15:32:51.660000Z", false, { "gpt-5.6-luna": 0.5151288, "gpt-6.3-astra": 5489.306796 }, { system: 25.589808, thread_title: 7.4545368, user: 5456.77758 }],
@@ -1290,7 +1284,7 @@ const GAP = (() => {
     data_as_of: "2026-12-17T00:00:00Z",
     coverage_start: "2026-11-17T00:00:00Z",
     periods: [
-      ...recentShort.map(makeShort),
+      ...recentShort.map((p) => makePeriod(p, 300)),
       ...baseHistory.periods
         .filter((p) => p.window_minutes === 10080 ? p.starts_at >= "2026-11-15" : p.starts_at >= "2026-11-18")
         .map((p) => (p.window_minutes === 10080 && p.starts_at.startsWith("2026-12-06")
@@ -1305,11 +1299,6 @@ const GAP = (() => {
     ["2026-12-15", { "gpt-6.3-astra": 11.34 }],
     ["2026-12-16", { "gpt-6.3-astra": 49.09 }],
   ];
-  const syntheticCounts = (date, abs, tok) => {
-    const input = Math.round(tok * 0.04);
-    const output = Math.round(tok * 0.003);
-    return counts(date, abs, input, tok - input - output, output);
-  };
   return {
     now,
     usage: () => ({
@@ -1342,6 +1331,77 @@ const GAP = (() => {
       amounts: [387, 1090, 728, 1076, 469, 446, 560, 1292, 808],
       resetDay: ["2026-12-16", "2026-12-12"],
       prevModel: "gpt-6.3-astra",
+    },
+  };
+})();
+
+// 12/21 诊断里，12/18 周期的起止时间明确，首个 5 小时窗口却晚了 5 个多小时。
+// 12/20 周总量有值，首个 5 小时窗口用量为空，不能用剩下两个窗口反推换算比例。
+const NULL_USAGE = (() => {
+  const weekly = [
+    ["2026-12-20T04:49:08.573000Z", "2026-12-27T04:49:08.573000Z", false,
+      { "gpt-6-2-chat-thinking": 43.128325625, "gpt-6-2-thinking": 11.65096875, "gpt-6.3-astra": 2132.161486875 },
+      { system: 6.4930125, unknown: 11.65096875, user: 2168.7968 }],
+    ["2026-12-18T00:55:06Z", "2026-12-19T21:47:54Z", false, null],
+  ];
+  const short = [
+    ["2026-12-20T17:03:27.494000Z", "2026-12-20T22:03:27.494000Z", true, { "gpt-6-2-chat-thinking": 276.021284 }],
+    ["2026-12-20T09:49:28.868000Z", "2026-12-20T14:49:28.868000Z", false, { "gpt-6-2-thinking": 74.5662, "gpt-6.3-astra": 3621.64548 }, { unknown: 74.5662, user: 3621.64548 }],
+    ["2026-12-20T04:49:31.597000Z", "2026-12-20T09:49:31.597000Z", false, null],
+    ["2026-12-19T18:46:18.826000Z", "2026-12-19T21:47:54Z", true, { "gpt-6.3-astra": 1969.702944 }, { system: 57.587328, user: 1912.115616 }],
+    ["2026-12-19T13:42:08.883000Z", "2026-12-19T18:42:08.883000Z", false, { "gpt-6.3-astra": 10027.655232 }],
+    ["2026-12-19T08:39:08.839000Z", "2026-12-19T13:39:08.839000Z", false, { "gpt-6.3-astra": 10036.051788 }],
+    ["2026-12-18T13:14:06.818000Z", "2026-12-18T18:14:06.818000Z", true, { "gpt-6-2-chat-thinking": 125.183191 }],
+    ["2026-12-18T06:29:03.020000Z", "2026-12-18T11:29:03.020000Z", true, { "gpt-5.6-luna": 0.2595624, "gpt-6.3-astra": 8327.267484 }, { system: 56.388048, thread_title: 0.2595624, user: 8270.879436 }],
+    ["2026-12-17T11:00:51.262000Z", "2026-12-17T16:00:51.262000Z", false, { "gpt-6.3-astra": 10017.400248 }, { system: 44.304048, user: 9973.0962 }],
+    ["2026-12-17T05:35:17.141000Z", "2026-12-17T10:35:17.141000Z", true, { "gpt-5.6-luna": 0.2549004, "gpt-6.3-astra": 9157.404084 }, { thread_title: 0.2549004, user: 9157.404084 }],
+  ];
+  const base = GAP.history();
+  const periods = [
+    ...weekly.map((p) => makePeriod(p, 10080)),
+    ...short.map((p) => makePeriod(p, 300)),
+    ...base.periods.filter((p) => p.window_minutes === 10080 || p.starts_at >= "2026-11-21"),
+  ].sort((a, b) => b.starts_at.localeCompare(a.starts_at));
+  // 复用上份诊断的每日明细，按两次查询中用量最多那天的 credits 换到同一尺度。
+  const scale = 788.811226 / 966.4;
+  return {
+    now: Date.parse("2026-12-21T11:16:53.697Z"),
+    usage: () => ({
+      ...GAP.usage(),
+      rate_limit: {
+        allowed: true, limit_reached: false,
+        primary_window: { used_percent: 0, limit_window_seconds: 18000, reset_after_seconds: 18000, reset_at: 1797869810 },
+        secondary_window: { used_percent: 23, limit_window_seconds: 604800, reset_after_seconds: 495161, reset_at: 1798346971 },
+      },
+    }),
+    history: () => ({ ...base, periods, data_as_of: "2026-12-21T00:00:00Z", coverage_start: "2026-11-21T00:00:00Z" }),
+    breakdown: [
+      ...GAP.breakdown.filter((r) => r.date < "2026-12-15").map((r) => day(r.date, Object.fromEntries(
+        r.models.map((m) => [m.speed === "standard" ? m.model : `${m.model}:${m.speed}`, m.credits * scale]),
+      ))),
+      day("2026-12-15", { "gpt-6.3-astra": 9.254461943619287, "gpt-5.6-luna": 0.0009972292094551072 }),
+      day("2026-12-16", { "gpt-6.3-astra": 40.068380928892154, "gpt-5.6-luna": 0.00179360525967473 }),
+      day("2026-12-17", { "gpt-6.3-astra": 87.93440924331, "gpt-5.6-luna": 0.0005940741819530736 }),
+      day("2026-12-18", { "gpt-6.3-astra": 38.06, "gpt-6.2-sol": 0.25 }),
+      day("2026-12-19", { "gpt-6.3-astra": 100 }),
+      day("2026-12-20", { "gpt-6.3-astra": 61.93, "gpt-6.2-sol": 0.58 }),
+    ],
+    totals: [
+      ...GAP.totals.filter((r) => r.date < "2026-12-15"),
+      counts("2026-12-15", 89.442687, 69041, 5214749, 23782),
+      counts("2026-12-16", 387.229203, 579313, 17685363, 95006),
+      counts("2026-12-17", 849.784201, 949286, 44879978, 211290),
+      syntheticCounts("2026-12-18", 370.3, 19919976),
+      syntheticCounts("2026-12-19", 966.4, 62921279),
+      syntheticCounts("2026-12-20", 604.2, 34225457),
+    ],
+    expectedComputed: {
+      weeklyCount: 9, shortCount: 62, quotaApprox: false,
+      per100: 2793, shortRatio: 0.15625, live: 0.23, previousEstimated: false,
+      cutThrough: 7, partialFrom: 9, derivedIndices: [1, 2],
+      settled: [21.87, 47.63, 79.6, 61.98, 89.5, 34, 38.6, 52.06, 97.9, 87.11],
+      amounts: [604, 1337, 2327, 728, 1076, 469, 446, 560, 1292, 251],
+      resetDay: ["2026-12-20", "2026-12-18", "2026-12-17"],
     },
   };
 })();
@@ -1449,6 +1509,7 @@ const summarize = () => {
           quotaApprox: v.quotaApprox,
           quotaTotal: v.quotaTotal,
           quotaSum: v.models.reduce((a, m) => a + m.quota, 0),
+          tokens: v.tokens,
           modelCount: v.models.length,
           estimated: v.estimated,
           estOverflow: v.estOverflow,
@@ -1628,7 +1689,7 @@ function report(label, { views, requests, problems, saved, diag }, opts) {
         const historySample = samples.find((s) => s.path.includes("plan_limit_history"));
         const current = views[0].check;
         const previous = views[1]?.check;
-        const ok = historySample?.periodCount === 63
+        const ok = historySample?.periodCount === (expected.weeklyCount ?? 8) + (expected.shortCount ?? 55)
           && historySample.weekly.length === (expected.weeklyCount ?? 8)
           && historySample.short.length === (expected.shortCount ?? 55)
           && current?.live === (expected.live ?? 0.62) && current?.quotaApprox === (expected.quotaApprox ?? true)
@@ -1643,6 +1704,17 @@ function report(label, { views, requests, problems, saved, diag }, opts) {
           && expected.resetDay.every((d, i) => computed.cycles[i].days.includes(d));
         console.log(`核对    新诊断的换算比例、周期用量及重置当天拆分  ${ok ? "一致（允许舍入误差）" : "不一致！"}`);
         if (!ok) process.exitCode = 1;
+        if (opts.scenario === NULL_USAGE) {
+          const cycle = computed.cycles[1];
+          const restored = historySample?.weekly?.[1]?.[2] === null && historySample?.short?.[2]?.[2] === null
+            && cycle?.start === "2026-12-18T00:55:06.000Z" && cycle.end === "2026-12-19T21:47:54.000Z"
+            && cycle.days.join() === "2026-12-18,2026-12-19" && computed.cycles[2]?.end === cycle.start
+            && previous?.tokens === 82841255 && previous.quotaApprox === false && views[1].num === "47.6%"
+            && views[1].models.some((row) => row.includes("gpt-6-2-chat-thinking"))
+            && views[1].notices.some((n) => n.includes("5 小时窗口")) && views[1].notices.some((n) => n.includes("数据可能不完整"));
+          console.log(`核对    空用量、提前重置边界和补回的模型  ${restored ? "通过" : "不一致！"}`);
+          if (!restored) process.exitCode = 1;
+        }
         if (expected.model) {
           const priced = current?.modelCount === 1 && !current.unknownModels.includes(expected.model)
             && views[0].models.some((row) => row.includes(expected.model))
@@ -1699,8 +1771,9 @@ function report(label, { views, requests, problems, saved, diag }, opts) {
     }
     return;
   }
-  const name = ["reset", "settled", "month", "team", "limited", "shift", "stale", "catchup", "astra", "gap"].find((k) => args.has(`--${k}`)) || "";
-  const scenario = { reset: RESET, settled: SETTLED, month: MONTH, team: TEAM, limited: LIMITED, shift: SHIFT, stale: STALE, catchup: CATCHUP, astra: ASTRA, gap: GAP }[name] || BASE;
+  const scenarios = { reset: RESET, settled: SETTLED, month: MONTH, team: TEAM, limited: LIMITED, shift: SHIFT, stale: STALE, catchup: CATCHUP, astra: ASTRA, gap: GAP, "null-usage": NULL_USAGE };
+  const name = Object.keys(scenarios).find((k) => args.has(`--${k}`)) || "";
+  const scenario = scenarios[name] || BASE;
   const opts = { mobile: args.has("--mobile"), dark: args.has("--dark"), noHistory: args.has("--no-history"), scenario };
   const tag = [opts.mobile ? "mobile" : "desktop", opts.dark ? "dark" : "light", name, opts.noHistory ? "nohistory" : ""]
     .filter(Boolean)
