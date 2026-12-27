@@ -8,8 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "../codex-quota-lens.user.js
 const context = vm.createContext({ window: {} });
 const end = source.indexOf("  const STYLE =");
 assert.ok(end > 0, "找不到样式常量前的计算与渲染代码");
-vm.runInContext(source.slice(0, end) + "globalThis.check = { buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths };})();", context);
-const { buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, diagPaths } = context.check;
+vm.runInContext(source.slice(0, end) + "globalThis.check = { modelName, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths };})();", context);
+const { modelName, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths } = context.check;
 const model = (name, input, cached = 0, output = 0) => ({
   model: name, speed: "standard", credits: 0,
   uncached_text_input_tokens: input, cached_text_input_tokens: cached, text_output_tokens: output,
@@ -51,29 +51,33 @@ close(sol.amountParts[1].usd, 9.31);
 const astra = view.models.find((m) => m.model === "gpt-6-astra");
 assert.equal(astra.amountParts[0].usd, 0);
 assert.equal(astra.unsettled, true);
-assert.match(renderFigures(view), /\$5\.17（已结算）/);
-assert.match(renderFigures(view), /\$17\.82（未结算）/);
+assert.match(renderFigures(view), /已结算 \$5\.17/);
+assert.match(renderFigures(view), /\+ 未结算 \$17\.82/);
 assert.match(renderModels(view), /已结算时段/);
 assert.match(renderModels(view), /未结算时段/);
-assert.match(renderModels(view), /\$9\.31（未结算）/);
+assert.match(renderModels(view), /含未结算 \$9\.31/);
 
 data.history.asOf = Date.parse("2026-11-13T00:00:00Z");
 view = buildView(data, 0);
 checkTotals(view);
 assert.equal(view.amountParts[1].usd, 0);
+assert.doesNotMatch(renderFigures(view), /未结算/);
+assert.doesNotMatch(renderModels(view), /未结算/);
+assert.doesNotMatch(modelDetail(view.models[0]), /已结算时段|未结算时段/);
 data.history.asOf = Date.parse("2026-11-11T00:00:00Z");
 data.cycles[0].settled = 0;
 data.cycles[0].breakdowns = {};
 view = buildView(data, 0);
 checkTotals(view);
 assert.equal(view.amountParts[0].usd, 0);
+assert.match(renderFigures(view), /全部未结算/);
 
 data.history = null;
 data.cycles[0].settled = NaN;
 view = buildView(data, 0);
 assert.equal(view.amountParts, null);
 assert.equal(view.models[0].amountParts, undefined);
-assert.match(renderFigures(view), /无法区分已结算与未结算/);
+assert.doesNotMatch(renderFigures(view), /无法区分已结算与未结算|未结算/);
 assert.doesNotMatch(renderModels(view), /ql-detail-label/);
 
 data.history = { asOf: Date.parse("2026-11-12T00:00:00Z"), periods: [] };
@@ -86,8 +90,11 @@ checkTotals(view);
 assert.equal(view.amountParts[0].unknownPricing, true);
 assert.equal(view.missingDays, 1);
 assert.equal(view.amountParts[1].usd, 0);
-assert.match(renderModels(view), /没有公开 API 价格/);
-assert.match(renderModels(view), /没有 Token 明细/);
+assert.match(renderModels(view), /无公开 API 价格/);
+assert.match(renderModels(view), /无 Token 明细/);
+assert.doesNotMatch(renderModels(view), /c-usd">—<small>/);
+assert.match(renderModels(view), /ql-row-total[\s\S]*\$0\.00\*/);
+assert.match(renderDays(view, {}), /\$0\.00\*/);
 
 const astra63Days = buildPersonalDays([
   countsAstra63("2026-12-11", 155),
@@ -124,15 +131,17 @@ for (const row of view.models) {
   assert.equal(row.total, 5505000);
   assert.equal(row.fallback, false);
 }
-assert.doesNotMatch(renderModels(view), /没有公开 API 价格/);
+assert.doesNotMatch(renderModels(view), /无公开 API 价格/);
 assert.match(renderModels(view), /gpt-6\.3-astra/);
-assert.match(renderModels(view), /\$12\.40（未结算）/);
+assert.match(renderFigures(view), /\+ 未结算 \$12\.40/);
+assert.match(renderModels(view), /<small>未结算<\/small>/);
+assert.match(renderModels(view), /含未结算 \$12\.40/);
 astra63Data.cycles[0].days = buildTeamDays([
   { date: "2026-12-11", models: [{ ...model("gpt-6.3-astra", 500000, 5000000, 5000), speed: "ultrafast" }] },
 ], []);
 view = buildView(astra63Data, 0);
 assert.equal(view.models[0].unknownPricing, true);
-assert.match(renderModels(view), /没有公开 API 价格/);
+assert.match(renderModels(view), /无公开 API 价格/);
 
 const period = { start, end: finish, minutes: 10080, used: 0.1, complete: false, breakdowns: {} };
 const cycles = buildCycles({ current: period, periods: [period], asOf: data.history.asOf },
@@ -374,4 +383,72 @@ const mkPeriod = (minutes, s, e, bp, complete, models = [["gpt-6.3-astra", bp]])
   assert.match(renderNotices(buildView({ ...dataset, history: overlap, cycles: overlapCycles }, 1)), /窗口跨了两个周期/);
 }
 
-console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径脱敏。");
+// 2026-12-27 诊断回归：other 归一为 unknown、微小未知价格不连累已定价模型、已结算缺模型文案、窗口边界不重叠与前缀不丢弃
+{
+  assert.equal(modelName("other"), "unknown");
+  const now1203 = Date.parse("2026-12-05T00:00:00Z");
+  const wPrev = mkPeriod(10080, "2026-12-02T06:17:00.424Z", "2026-12-03T07:27:36Z", 3400.4, true, [["gpt-6.2-astra", 3400.4]]);
+  const wNext = mkPeriod(10080, "2026-12-03T07:51:37.273Z", "2026-12-06T13:08:24.676Z", 8950, true, [["gpt-6.2-astra", 8788], ["gpt-6.2-sol", 161.3], ["unknown", 0.7]]);
+  const sPrev = mkPeriod(300, "2026-12-03T05:12:03.607Z", "2026-12-03T07:27:36Z", 9412.4, true, [["gpt-6.2-astra", 9412.4]]);
+  const sNext = mkPeriod(300, "2026-12-03T07:51:37.274Z", "2026-12-03T12:51:37.274Z", 7216.1, true, [["gpt-6.2-astra", 7160.1], ["gpt-6.2-sol", 54.8], ["unknown", 0.7]]);
+  const range1203 = { start: Date.parse(wNext.starts_at), end: Date.parse(wNext.ends_at), known: true };
+  const h1203 = parseHistory({ periods: [wPrev, wNext, sPrev, sNext], data_as_of: "2026-12-05T00:00:00Z", boundary_tolerance_seconds: 60 },
+    { used_percent: 90, limit_window_seconds: 604800, reset_at: range1203.end / 1000 }, range1203, now1203);
+  const c1203 = buildCycles(h1203, { used_percent: 90, limit_window_seconds: 604800 }, range1203, now1203);
+  const d1203 = buildPersonalDays(
+    [{ date: "2026-12-03", totals: { credits: 317.5, uncached_text_input_tokens: 400000, cached_text_input_tokens: 15600000, text_output_tokens: 133452, text_total_tokens: 16133452 } }],
+    [{ date: "2026-12-03", models: [{ model: "gpt-6.2-astra", speed: "standard", credits: 32.71 }, { model: "gpt-6.2-sol", speed: "standard", credits: 0.14 }, { model: "other", speed: "standard", credits: 0.002 }] }],
+  );
+  const astra1203 = d1203[0].models.find((m) => m.model === "gpt-6.2-astra");
+  const sol1203 = d1203[0].models.find((m) => m.model === "gpt-6.2-sol");
+  const unk1203 = d1203[0].models.find((m) => m.model === "unknown");
+  assert.equal(astra1203.fallback, false);
+  assert.equal(sol1203.fallback, false);
+  assert.equal(unk1203.fallback, true);
+  assignDays(c1203, d1203, h1203, NaN, now1203);
+  const ds1203 = { mode: "personal", usage: {}, now: now1203, minutes: 10080, history: h1203, cycles: c1203, days: d1203 };
+  const vNext = buildView(ds1203, 0);
+  const vPrev = buildView(ds1203, 1);
+  assert.deepEqual(Array.from(vPrev.unknownModels), []);
+  assert.deepEqual(Array.from(vNext.unknownModels), ["unknown"]);
+  assert.equal(vNext.models.filter((m) => m.model === "unknown").length, 1);
+
+  // 已结算但官网周历史里缺少某模型时，提示文案不误报「还没进官网结算」
+  const settledMissingDays = buildTeamDays([
+    { date: "2026-12-20", models: [model("gpt-6.2-sol", 1000)] },
+    { date: "2026-12-26", models: [model("gpt-6.2-sol", 1000)] },
+  ], []);
+  const settledMissingData = {
+    mode: "team", usage: {}, now: Date.parse("2026-12-27T00:00:00Z"), minutes: 10080,
+    history: { asOf: Date.parse("2026-12-25T00:00:00Z"), periods: [] },
+    cycles: [{ start: Date.parse("2026-12-20T00:00:00Z"), end: Date.parse("2026-12-27T00:00:00Z"), until: Date.parse("2026-12-27T00:00:00Z"),
+      known: true, current: true, partial: false, settled: 0.1, live: 0.2, days: [settledMissingDays[0]],
+      breakdowns: { model: [{ key: "gpt-6.3-astra", ratio: 0.1 }] } }],
+  };
+  assert.match(renderModels(buildView(settledMissingData, 0)), /官网该周期的限额历史里没有这个模型/);
+  settledMissingData.cycles[0].days = [settledMissingDays[1]];
+  assert.match(renderModels(buildView(settledMissingData, 0)), /这部分用量还没进官网结算/);
+
+  // 边界容差内的已截断旧短窗不进入下个周期；buildView.periods 不重复收容 5 分钟前的旧窗；dayShares 不把本周期容差前缀记作 lost
+  const nowB = Date.parse("2026-12-18T00:00:00Z");
+  const cStart = Date.parse("2026-12-16T04:18:33Z");
+  const cEnd = Date.parse("2026-12-23T04:18:33Z");
+  const prevEnd = Date.parse("2026-12-16T04:18:10Z");
+  const sOldCut = { minutes: 300, start: Date.parse("2026-12-16T04:17:50Z"), end: prevEnd, cutAt: prevEnd, used: 0.5, complete: true, breakdowns: {} };
+  const sOld5m = { minutes: 300, start: Date.parse("2026-12-16T04:13:00Z"), end: prevEnd, cutAt: prevEnd, used: 0.5, complete: true, breakdowns: {} };
+  const sPrefix = { minutes: 300, start: Date.parse("2026-12-16T04:18:11Z"), end: Date.parse("2026-12-16T09:18:11Z"), cutAt: NaN, used: 0.2, complete: true, breakdowns: {} };
+  const hB = { asOf: Date.parse("2026-12-17T00:00:00Z"), coverageStart: Date.parse("2026-12-01T00:00:00Z"), boundary: 60000, tolerance: 600000, periods: [sOld5m, sOldCut, sPrefix] };
+  assert.deepEqual(Array.from(activeShortsIn(hB, 300, cStart, cEnd)), [sPrefix]);
+  const ownerCur = { start: cStart, end: cEnd, until: cEnd, known: true, current: true, partial: false, settled: 0.03, live: 0.03, days: [], breakdowns: {} };
+  const ownerPrev = { start: Date.parse("2026-12-12T04:34:00Z"), end: prevEnd, until: prevEnd, known: true, current: false, partial: false, settled: 0.1, live: 0.1, days: [], breakdowns: {} };
+  const vB = buildView({ mode: "personal", usage: {}, now: nowB, minutes: 10080, history: hB, cycles: [ownerCur, ownerPrev], days: [] }, 0);
+  assert.deepEqual(Array.from(vB.periods), [sPrefix]);
+  const vBPrev = buildView({ mode: "personal", usage: {}, now: nowB, minutes: 10080, history: hB, cycles: [ownerCur, ownerPrev], days: [] }, 1);
+  assert.deepEqual(Array.from(vBPrev.periods), [sOld5m, sOldCut]);
+  const hPrefix = { ...hB, periods: [sPrefix] };
+  const dsPrefix = dayShares([ownerCur], Date.parse("2026-12-16T00:00:00Z"), hPrefix, nowB, true);
+  assert.equal(dsPrefix.lost, 0);
+  close(dsPrefix.shares[0], 1);
+}
+
+console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径脱敏、other 归一化与窗口边界。");

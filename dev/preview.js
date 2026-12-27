@@ -1460,6 +1460,11 @@ function backend(url, headers, opts) {
   if (p === "/backend-api/wham/usage/daily-token-usage-breakdown") return [200, { units: "percent", data: normalize(fillDays(S.breakdown, url)) }];
   if (p === "/backend-api/wham/analytics/daily-workspace-usage-counts") return [200, { data: inRange(S.totals, url), balance_unit: "credit", group_by: "day" }];
   if (p === "/backend-api/wham/rate-limit-reset-credits") return [200, resetCredits()];
+  if (p === "/backend-api/wham/rate-limit-reset-credits/history") {
+    const asOfIso = new Date(S.now).toISOString();
+    const startIso = new Date(S.now - 30 * 86400000).toISOString();
+    return [200, { events: [], window_start: startIso, as_of: asOfIso, next_cursor: null }];
+  }
   return [404, { detail: "Not Found" }];
 }
 
@@ -1483,7 +1488,7 @@ const VIEW_HOOK = "const view = buildView(state.data, state.index);";
 
 // 在页面里运行：面板上的关键文字，加上 buildView 的结果用来核对
 const summarize = () => {
-  const root = document.getElementById("cql-root");
+  const root = document.getElementById("cql-host")?.shadowRoot?.getElementById("cql-root") || document.getElementById("cql-root");
   const text = (el) => (el ? el.innerText.replace(/\s+/g, " ").trim() : "");
   const all = (sel) => [...root.querySelectorAll(sel)].map(text);
   const v = window.__cqlView;
@@ -1591,11 +1596,14 @@ async function shoot(opts) {
 
   // 让视口刚好容下整个面板，再对面板单独截图
   const fullPanel = async (file) => {
-    const height = await page.evaluate(() => document.getElementById("cql-root").scrollHeight);
+    const height = await page.evaluate(() => {
+      const r = document.getElementById("cql-host")?.shadowRoot?.getElementById("cql-root") || document.getElementById("cql-root");
+      return r.scrollHeight + (r.offsetHeight - r.clientHeight);
+    });
     const margin = mobile ? 8 : 24;
     await page.setViewportSize({ width: page.viewportSize().width, height: height + margin * 2 });
     await page.waitForFunction(() => {
-      const r = document.getElementById("cql-root");
+      const r = document.getElementById("cql-host")?.shadowRoot?.getElementById("cql-root") || document.getElementById("cql-root");
       return r.scrollHeight <= r.clientHeight + 1;
     });
     await page.locator("#cql-root").screenshot({ path: file, animations: "disabled" });
@@ -1617,12 +1625,12 @@ async function shoot(opts) {
     while (await page.$(NEWER)) await page.click(NEWER);
 
     await page.evaluate(() => {
-      const root = document.getElementById("cql-root");
+      const root = document.getElementById("cql-host")?.shadowRoot?.getElementById("cql-root") || document.getElementById("cql-root");
       root.querySelectorAll("details.ql-fold").forEach((d) => (d.open = true));
       root.querySelectorAll("button.ql-row").forEach((b, i) => i < 2 && b.click());
     });
     await page.click("#cql-root [data-act=diag]");
-    await page.waitForFunction(() => document.querySelector("#cql-root .ql-diag textarea")?.value);
+    await page.waitForFunction(() => (document.getElementById("cql-host")?.shadowRoot || document).querySelector("#cql-root .ql-diag textarea")?.value);
     diag = await page.$eval("#cql-root .ql-diag textarea", (t) => t.value);
     const diagFile = path.join(OUT, `${tag}-diag.json`);
     fs.writeFileSync(diagFile, diag);
@@ -1718,7 +1726,7 @@ function report(label, { views, requests, problems, saved, diag }, opts) {
         if (expected.model) {
           const priced = current?.modelCount === 1 && !current.unknownModels.includes(expected.model)
             && views[0].models.some((row) => row.includes(expected.model))
-            && !views[0].notices.some((notice) => notice.includes("没有公开 API 价格"));
+            && !views[0].notices.some((notice) => notice.includes("无公开 API 价格"));
           console.log(`核对    新模型的名称、金额计价及近似额度  ${priced ? "通过" : "不一致！"}`);
           if (!priced) process.exitCode = 1;
         }

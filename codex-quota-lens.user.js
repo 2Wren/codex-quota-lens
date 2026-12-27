@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.12
+// @version      1.13
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
-// @author       Wren, Claude
+// @author       Wren
 // @match        https://chatgpt.com/*
 // @grant        none
 // @inject-into  content
@@ -21,7 +21,7 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.12";
+  const VERSION = "1.13";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
@@ -49,7 +49,22 @@
     "gpt-5.4-mini": { input: 0.75, cached: 0.075, output: 4.5, fast: 2 },
   };
 
-  const COLORS = ["#3554D1", "#14A098", "#E3A232", "#A35BD0", "#E0607A", "#6B7C93", "#5EA8F2", "#9DB03C"];
+  const COLORS = ["#5E6AD2", "#2B9A8E", "#C78D32", "#8E67C8", "#C85C75", "#6C7686", "#4C8AC9", "#7C9843"];
+
+  const svgIcon = (body, cls = "") =>
+    `<svg class="ql-svg${cls ? ` ${cls}` : ""}" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  const ICON = {
+    launch: svgIcon(`<path d="M2.5 5h11M2.5 8h7.5M2.5 11h9.5"/>`),
+    refresh: svgIcon(`<path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.5V6h-2.5"/>`),
+    close: svgIcon(`<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>`),
+    prev: svgIcon(`<path d="M9.5 4.5L6 8l3.5 3.5"/>`),
+    next: svgIcon(`<path d="M6.5 4.5L10 8l-3.5 3.5"/>`),
+    chev: svgIcon(`<path d="M4.5 6.5L8 10l3.5-3.5"/>`),
+    info: svgIcon(`<circle cx="8" cy="8" r="5.5"/><path d="M8 7.5v3M8 5.5h.01"/>`),
+    diag: svgIcon(`<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M4.5 6.25L6.75 8 4.5 9.75M8.5 9.75H11.5"/>`),
+    copy: svgIcon(`<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/>`),
+    check: svgIcon(`<path d="M3.5 8.5l3 3 6-6.5"/>`),
+  };
 
   const SOURCE_LABELS = {
     user: "你的对话",
@@ -143,11 +158,13 @@
     minutes === 10080 ? "每周" : minutes % 1440 === 0 ? `${minutes / 1440} 天` : minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
 
 
-  const modelName = (v) =>
-    String(v || "unknown")
+  const modelName = (v) => {
+    const name = String(v || "unknown")
       .trim()
       .toLowerCase()
       .replace(/-\d{4}-\d{2}-\d{2}$/, "");
+    return name === "other" ? "unknown" : name;
+  };
   const speedName = (v) => String(v || "standard").trim().toLowerCase();
   const itemModel = (item = {}) => modelName(item.model || item.model_id || item.model_name || item.name || item.id);
   const speedLabel = (speed) => (speed === "standard" ? "" : speed.charAt(0).toUpperCase() + speed.slice(1));
@@ -182,7 +199,10 @@
 
 
   let accessToken = null;
+  let tokenTask = null;
   let accountId = null;
+
+  const refreshToken = () => tokenTask || (tokenTask = fetchToken().finally(() => { tokenTask = null; }));
 
   async function fetchToken() {
     try {
@@ -223,15 +243,17 @@
   }
 
   async function api(path) {
-    if (!accessToken) accessToken = await fetchToken();
+    if (!accessToken) accessToken = await refreshToken();
     if (!accessToken) throw new Error("没有拿到登录凭证，请确认已登录 ChatGPT 后刷新页面");
+    const token = accessToken;
     try {
-      return await request(path, accessToken);
+      return await request(path, token);
     } catch (error) {
       if (error.status !== 401) throw error;
-      accessToken = await fetchToken();
-      if (!accessToken) throw error;
-      return request(path, accessToken);
+      if (accessToken === token) accessToken = null;
+      const fresh = accessToken || (accessToken = await refreshToken());
+      if (!fresh) throw error;
+      return request(path, fresh);
     }
   }
 
@@ -397,9 +419,9 @@
   const tokenShares = (weights, parts) => {
     const total = sum(weights, (w) => w.weight);
     const creditShares = weights.map((w) => w.weight / total);
-    if (weights.length === 1) return { shares: [1], fallback: false };
+    if (weights.length === 1) return { shares: [1], fallbacks: [false] };
     const all = parts.input + parts.cached + parts.output;
-    if (all <= EPS) return { shares: creditShares, fallback: true };
+    if (all <= EPS) return { shares: creditShares, fallbacks: weights.map(() => true) };
     const mix = { input: parts.input / all, cached: parts.cached / all, output: parts.output / all };
     const rates = weights.map((w) => {
       const p = priceFor(w.model, w.speed);
@@ -408,12 +430,13 @@
       return rate > EPS ? rate : null;
     });
     const known = rates.map((r, i) => ({ r, i })).filter((x) => x.r !== null);
-    if (!known.length) return { shares: creditShares, fallback: true };
+    if (!known.length) return { shares: creditShares, fallbacks: weights.map(() => true) };
     const knownWeight = sum(known, (x) => weights[x.i].weight);
+    const unknownShare = 1 - knownWeight / total;
     const average = known.reduce((acc, x) => acc + (x.r * weights[x.i].weight) / knownWeight, 0);
     const inverse = weights.map((w, i) => w.weight / (rates[i] ?? average));
     const inverseTotal = inverse.reduce((a, b) => a + b, 0);
-    return { shares: inverse.map((v) => v / inverseTotal), fallback: known.length !== weights.length };
+    return { shares: inverse.map((v) => v / inverseTotal), fallbacks: rates.map((r) => r === null || unknownShare > 0.01) };
   };
 
   const buildPersonalDays = (totalsList, breakdownList) => {
@@ -444,7 +467,7 @@
         }
 
         if (!hasBreakdown) weights = [{ model: "unknown", speed: "standard", weight: 1 }];
-        const { shares, fallback } = tokenShares(weights, parts);
+        const { shares, fallbacks } = tokenShares(weights, parts);
         const inputs = splitInteger(parts.input, shares);
         const cacheds = splitInteger(parts.cached, shares);
         const outputs = splitInteger(parts.output, shares);
@@ -458,7 +481,7 @@
           total: inputs[i] + cacheds[i] + outputs[i],
           credits: hasBreakdown ? w.weight : 0,
           estimated,
-          fallback: fallback || !hasBreakdown,
+          fallback: fallbacks[i] || !hasBreakdown,
         }));
         return makeDay(key, weight, parts, total, models, { absCredits });
       })
@@ -467,44 +490,63 @@
 
   async function loadDaily(params) {
     const query = params.toString();
+    const samples = [];
+    const breakdownPath = `/backend-api/wham/usage/daily-token-usage-breakdown?${query}`;
+    const teamPath = `/backend-api/wham/usage/daily-workspace-user-token-usage-breakdown?${query}`;
     // 两种账号都要用到这个每日明细，先发出去
-    const breakdown = api(`/backend-api/wham/usage/daily-token-usage-breakdown?${query}`);
+    const breakdown = api(breakdownPath);
     breakdown.catch(() => {});
     let team = null;
     try {
-      team = await api(`/backend-api/wham/usage/daily-workspace-user-token-usage-breakdown?${query}`);
+      team = await api(teamPath);
+      samples.push({ path: teamPath, body: team });
     } catch (error) {
+      samples.push({ path: teamPath, error: error.message });
       if (!(error.status === 400 && /no active workspace/i.test(error.detail || error.message))) throw error;
     }
     if (team) {
-      const rows = await breakdown.then(extractList, (error) => {
-        console.warn("[Codex 额度透镜] 读取每日明细失败，跨周期的日子只能按时长拆", error);
-        return [];
-      });
-      return { mode: "team", days: buildTeamDays(extractList(team), rows) };
+      const rows = await breakdown.then(
+        (body) => {
+          samples.push({ path: breakdownPath, body });
+          return extractList(body);
+        },
+        (error) => {
+          samples.push({ path: breakdownPath, error: error.message });
+          console.warn("[Codex 额度透镜] 读取每日明细失败，跨周期的日子只能按时长拆", error);
+          return [];
+        },
+      );
+      return { mode: "team", days: buildTeamDays(extractList(team), rows), samples };
     }
     const totalsParams = new URLSearchParams(params);
     totalsParams.set("workspace_user", "true");
-    const [rows, totals] = await Promise.all([breakdown, api(`/backend-api/wham/analytics/daily-workspace-usage-counts?${totalsParams}`)]);
-    return { mode: "personal", days: buildPersonalDays(extractList(totals), extractList(rows)) };
+    const totalsPath = `/backend-api/wham/analytics/daily-workspace-usage-counts?${totalsParams}`;
+    const [rows, totals] = await Promise.all([breakdown, api(totalsPath)]);
+    samples.push({ path: breakdownPath, body: rows }, { path: totalsPath, body: totals });
+    return { mode: "personal", days: buildPersonalDays(extractList(totals), extractList(rows)), samples };
   }
 
 
   // 官网自己只查 days=7；先试 30 天拿到更多周期，不行再退回 7 天
   async function loadHistory() {
+    const samples = [];
     try {
-      if (!(await resolveAccountId())) return null;
+      if (!(await resolveAccountId())) return { payload: null, samples };
     } catch {
-      return null;
+      return { payload: null, samples };
     }
     for (const days of [RANGE_DAYS, 7]) {
+      const path = `/backend-api/wham/usage/plan_limit_history?days=${days}`;
       try {
-        return await api(`/backend-api/wham/usage/plan_limit_history?days=${days}`);
+        const payload = await api(path);
+        samples.push({ path, body: payload });
+        return { payload, samples };
       } catch (error) {
+        samples.push({ path, error: error.message });
         console.warn(`[Codex 额度透镜] 读取官网限额历史失败（days=${days}）`, error);
       }
     }
-    return null;
+    return { payload: null, samples };
   }
 
   // used_basis_points：10000 = 100%；data_as_of 为结算截止时刻
@@ -555,13 +597,15 @@
     return { asOf: Date.parse(payload.data_as_of), coverageStart: Date.parse(payload.coverage_start), periods, current, tolerance, boundary };
   };
 
+  const periodEnd = (p) => (Number.isFinite(p.cutAt) ? p.cutAt : p.end);
+
   // 有窗口明确缺失用量时，不能把其余窗口当作整周合计，也不能用它们反推换算比例。
   const activeShortsIn = (history, shortMinutes, start, end) => {
     const boundary = history.boundary || 60000;
     if (Number.isFinite(history.coverageStart) && start < history.coverageStart - boundary) return [];
     const from = start - boundary;
     const until = Number.isFinite(history.asOf) ? Math.min(end, history.asOf) : end;
-    const windows = history.periods.filter((p) => p.minutes === shortMinutes && p.start >= from && p.start < until);
+    const windows = history.periods.filter((p) => p.minutes === shortMinutes && p.start >= from && p.start < until && periodEnd(p) > start);
     return windows.some((p) => !Number.isFinite(p.used)) ? [] : windows.filter((p) => p.used > EPS);
   };
 
@@ -771,10 +815,12 @@
       // 在周期结束那一刻或之后才开始的窗口不可能有它的用量（Team 实测有窗口正好从重置那一刻开始）
       const lead = spans[0][0];
       const end = owners[owners.length - 1].until;
+      const boundary = history?.boundary || 60000;
+      const isOwnPrefix = (p) => lead > ts && p.start >= lead - boundary && p.start < lead && periodEnd(p) > lead;
       const parts = spans.map(([s], k) =>
         usageIn(history, s, k + 1 < spans.length ? spans[k + 1][0] : hi, (p) => p.start < owners[k].until),
       );
-      const head = usageIn(history, ts, lead);
+      const head = usageIn(history, ts, lead, (p) => !isOwnPrefix(p));
       const tail = usageIn(history, end, hi, (p) => p.start >= end);
       // 有空值时退回按窗口时长拆，仍要扣掉不属于任何已知周期的部分。
       if (head.missing || tail.missing || parts.some((u) => u.missing)) {
@@ -1107,11 +1153,17 @@
           })),
         );
 
-    const tolerance = history?.tolerance || 0;
-    const periods = (history?.periods || []).filter((p) => p.minutes !== minutes && p.start >= c.start - tolerance && p.start < c.until);
-    // 周期自然结束时 5 小时窗口可能仍在计时，跨到下一期的部分没有独立用量。
     const boundary = history?.boundary || 60000;
     const nextStart = cycles[index - 1]?.start ?? Infinity;
+    const periods = (history?.periods || []).filter(
+      (p) =>
+        p.minutes !== minutes &&
+        p.start >= c.start - boundary &&
+        p.start < c.until &&
+        periodEnd(p) > c.start &&
+        (p.start < nextStart - boundary || periodEnd(p) <= nextStart),
+    );
+    // 周期自然结束时 5 小时窗口可能仍在计时，跨到下一期的部分没有独立用量。
     const shortMinutes = windowSeconds(short) / 60 || 300;
     const crossesWeek = c.derived && history.periods.some((p) => {
       if (p.minutes !== shortMinutes || !(p.used > EPS)) return false;
@@ -1141,17 +1193,23 @@
     };
   };
 
-  async function load() {
+  async function load(force) {
     const now = Date.now();
-    accessToken = await fetchToken();
+    if (!accessToken) accessToken = await refreshToken();
     if (!accessToken) throw new Error("没有拿到登录凭证，请确认已登录 ChatGPT 后刷新页面");
-    const usage = await api("/backend-api/wham/usage");
-    const { weekly, short } = pickWindows(usage);
-    const range = cycleRange(weekly, now);
+    if (force === true) accountId = null;
     // 和官网一样一次查 30 天，切换周期时不用再请求
     const firstTs = dayOf(now - (RANGE_DAYS - 1) * DAY_MS);
     const params = new URLSearchParams({ start_date: utcDateKey(firstTs), end_date: utcDateKey(now), group_by: "day" });
-    const [daily, historyPayload] = await Promise.all([loadDaily(params), loadHistory()]);
+    const [usage, daily, historyResult] = await Promise.all([
+      api("/backend-api/wham/usage"),
+      loadDaily(params),
+      loadHistory(),
+    ]);
+    const historyPayload = historyResult.payload;
+    const rawSamples = [{ path: "/backend-api/wham/usage", body: usage }, ...historyResult.samples, ...daily.samples];
+    const { weekly, short } = pickWindows(usage);
+    const range = cycleRange(weekly, now);
     const history = parseHistory(historyPayload, weekly, range, now);
     const minutes = windowSeconds(weekly) / 60 || 10080;
     const shortMinutes = windowSeconds(short) / 60 || 300;
@@ -1162,7 +1220,7 @@
     cycles.forEach((c) => {
       c.partial = c.start < firstTs;
     });
-    return { mode: daily.mode, usage, weekly, short, history, now, cycles, quota, shortRatio, days: daily.days, minutes };
+    return { mode: daily.mode, usage, weekly, short, history, now, cycles, quota, shortRatio, days: daily.days, minutes, rawSamples };
   }
 
 
@@ -1191,24 +1249,24 @@
     const { index, count } = v.nav;
     if (count < 2) return `<span>${cycleLabel(v)}</span>`;
     return `<span class="ql-nav">
-        <button type="button" class="ql-nav-btn" data-act="older" aria-label="上一个周期"${index >= count - 1 ? " disabled" : ""}>‹</button>
-        <span>${cycleLabel(v)}</span>
-        <button type="button" class="ql-nav-btn" data-act="newer" aria-label="下一个周期"${index <= 0 ? " disabled" : ""}>›</button>
+        <button type="button" class="ql-nav-btn" data-act="older" aria-label="上一个周期" title="上一个周期 (←)"${index >= count - 1 ? " disabled" : ""}>${ICON.prev}</button>
+        <span class="ql-nav-label">${cycleLabel(v)}</span>
+        <button type="button" class="ql-nav-btn" data-act="newer" aria-label="下一个周期" title="下一个周期 (→)"${index <= 0 ? " disabled" : ""}>${ICON.next}</button>
       </span>`;
   };
 
   const renderHeader = (view) => `
     <header class="ql-head">
       <h2>Codex 额度</h2>
-      <div class="ql-actions">
-        <button type="button" class="ql-btn" data-act="refresh">刷新</button>
-        <button type="button" class="ql-btn ql-icon" data-act="close" aria-label="关闭">×</button>
-      </div>
       <p>${
         view
-          ? `<span class="ql-mode">${view.mode === "team" ? "Team 工作区" : "个人账号"}</span>${renderNav(view)}`
+          ? `<span class="ql-mode">${view.mode === "team" ? "Team" : "个人"}</span>${renderNav(view)}`
           : "<span>正在读取</span>"
       }</p>
+      <div class="ql-actions">
+        <button type="button" class="ql-btn ql-icon" data-act="refresh" aria-label="刷新" title="刷新 (R)">${ICON.refresh}</button>
+        <button type="button" class="ql-btn ql-icon" data-act="close" aria-label="关闭" title="关闭 (Esc)">${ICON.close}</button>
+      </div>
     </header>`;
 
   const paceSentence = (v) => {
@@ -1217,10 +1275,10 @@
       const lag = !(Number.isFinite(v.asOf) && v.asOf < v.range.end)
         ? ""
         : v.estimated
-          ? `官网只结算到 ${esc(fmtTime(v.asOf))}，之后的 ${fmtPct(v.pending)} 是按每日明细估的${v.atLeast ? "，没有明细的日子还没算进来" : ""}。`
+          ? `结算截至 ${esc(fmtTime(v.asOf))}，之后 ${fmtPct(v.pending)} 按每日明细估算${v.atLeast ? "（缺明细日未计入）" : ""}。`
           : v.estOverflow
-            ? `官网只结算到 ${esc(fmtTime(v.asOf))}，之后的用量明细远超单个周期，中间可能漏掉了重置周期，暂不估算。`
-            : `官网只结算到 ${esc(fmtTime(v.asOf))}，之后的用量还没算进来。`;
+            ? `结算截至 ${esc(fmtTime(v.asOf))}，后续明细超出单周期上限，暂不估算。`
+            : `结算截至 ${esc(fmtTime(v.asOf))}，之后用量未计入。`;
       return ended + lag;
     }
     if (v.live >= 1) return `本周额度已用完，${esc(fmtTime(v.range.end))} 重置。`;
@@ -1275,21 +1333,20 @@
          <span class="ql-marker-label${v.elapsed < 0.12 ? " is-start" : v.elapsed > 0.88 ? " is-end" : ""}" style="left:${(v.elapsed * 100).toFixed(2)}%">时间过去 ${fmtPct(v.elapsed)}</span>`
       : "";
 
-    const swatchSettled = `linear-gradient(90deg, ${[...v.colorOf.values()].slice(0, 3).join(", ") || "var(--accent), var(--accent)"})`;
     const keys = v.estimated
       ? `
-        <div class="ql-key"><span class="ql-swatch" style="background:${swatchSettled}"></span>已结算 <b>${fmtPct(v.settled)}</b><span class="ql-key-note">截至 ${esc(fmtTime(v.asOf))}</span></div>
+        <div class="ql-key"><span class="ql-swatch ql-swatch-settled"></span>已结算 <b>${fmtPct(v.settled)}</b><span class="ql-key-note">截至 ${esc(fmtTime(v.asOf))}</span></div>
         <div class="ql-key"><span class="ql-swatch ql-swatch-pending"></span>尚未结算 <b>≈${fmtPct(v.pending)}</b><span class="ql-key-note">估算</span></div>
         <div class="ql-key"><span class="ql-swatch ql-swatch-empty"></span>没用到 <b>≈${fmtPct(Math.max(0, 1 - v.live))}</b></div>`
       : !v.current
       ? `
-        <div class="ql-key"><span class="ql-swatch" style="background:${swatchSettled}"></span>已用 <b>${fmtPct(v.settled)}</b>${
+        <div class="ql-key"><span class="ql-swatch ql-swatch-settled"></span>已用 <b>${fmtPct(v.settled)}</b>${
           Number.isFinite(v.asOf) && v.asOf < v.range.end ? `<span class="ql-key-note">截至 ${esc(fmtTime(v.asOf))}</span>` : ""
         }</div>
         <div class="ql-key"><span class="ql-swatch ql-swatch-empty"></span>${v.atLeast ? "最多剩" : "没用到"} <b>${fmtPct(Math.max(0, 1 - v.settled))}</b></div>`
       : v.hasSettled
       ? `
-        <div class="ql-key"><span class="ql-swatch" style="background:${swatchSettled}"></span>已结算 <b>${fmtPct(v.settled)}</b>${
+        <div class="ql-key"><span class="ql-swatch ql-swatch-settled"></span>已结算 <b>${fmtPct(v.settled)}</b>${
           !Number.isFinite(v.asOf)
             ? ""
             : `<span class="ql-key-note">${v.asOf <= v.range.start ? "官网还没结算到本周期" : `截至 ${esc(fmtTime(v.asOf))}`}</span>`
@@ -1297,14 +1354,14 @@
         <div class="ql-key"><span class="ql-swatch ql-swatch-pending"></span>尚未结算 <b>${fmtPct(v.pending)}</b></div>
         <div class="ql-key"><span class="ql-swatch ql-swatch-empty"></span>剩余 <b>${fmtPct(Math.max(0, 1 - v.live))}</b></div>`
       : `
-        <div class="ql-key"><span class="ql-swatch" style="background:var(--accent)"></span>已用 <b>${fmtPct(v.live)}</b><span class="ql-key-note">实时</span></div>
+        <div class="ql-key"><span class="ql-swatch ql-swatch-settled"></span>已用 <b>${fmtPct(v.live)}</b><span class="ql-key-note">实时</span></div>
         <div class="ql-key"><span class="ql-swatch ql-swatch-empty"></span>剩余 <b>${fmtPct(Math.max(0, 1 - v.live))}</b></div>`;
 
     const lead = v.current ? "本周额度已用" : v.estimated ? "这个周期大约用了" : v.atLeast ? "这个周期至少用了" : "这个周期用了";
     const short = v.shortWindow
       ? `<div class="ql-short">
            <span>${esc(fmtWindow(v.shortWindow.minutes))}窗口</span>
-           ${mini(v.shortWindow.used, "var(--ink)")}
+           ${mini(v.shortWindow.used, "var(--text-1)")}
            <b>${esc(trim(v.shortWindow.percent, 1))}%</b>
            ${v.shortWindow.idle ? "<span>还没开始计时</span>" : Number.isFinite(v.shortWindow.reset) ? `<span>${esc(fmtClock(v.shortWindow.reset))} 重置</span>` : ""}
          </div>`
@@ -1328,65 +1385,70 @@
       </section>`;
   };
 
-  const renderAmountParts = (parts) => parts
-    ? `<span class="ql-amount-part">${fmtUsd(parts[0].usd)}${parts[0].unknownPricing ? "*" : ""}（已结算）</span> <span class="ql-amount-part">+ ${fmtUsd(parts[1].usd)}${parts[1].unknownPricing ? "*" : ""}（未结算）</span>`
-    : "无法区分已结算与未结算";
+  const hasAmountPart = (p) => Boolean(p) && (p.total > EPS || p.credits > EPS || p.usd > EPS);
+
+  const renderAmountNote = (parts, compact = false) => {
+    if (!parts || !hasAmountPart(parts[1])) return "";
+    if (!hasAmountPart(parts[0])) return compact ? "未结算" : "全部未结算";
+    if (compact) return `含未结算 ${fmtUsd(parts[1].usd)}${parts[1].unknownPricing ? "*" : ""}`;
+    return `<span class="ql-amount-part">已结算 ${fmtUsd(parts[0].usd)}${parts[0].unknownPricing ? "*" : ""}</span> <span class="ql-amount-part">+ 未结算 ${fmtUsd(parts[1].usd)}${parts[1].unknownPricing ? "*" : ""}</span>`;
+  };
 
   const renderFigures = (v) => {
     const star = v.unknownModels.length ? "*" : "";
     const none = v.partial && !(v.tokens > 0);
     const projected = Number.isFinite(v.projectedUsd);
     const basis = projected
-      ? `按${v.hasSettled ? "已结算" : "实时"} ${fmtPct(v.projectionBase)} 周额度${v.hasSettled ? "折算" : "粗估"}`
+      ? `按 ${fmtPct(v.projectionBase)} ${v.hasSettled ? "折算" : "粗估"}`
       : "";
+    const amountNote = none ? "" : renderAmountNote(v.amountParts, false);
     return `
       <section class="ql-figures">
-        <div class="ql-figure"><b>${none ? "—" : `${fmtUsd(v.usd)}${star}`}</b><span>已统计 API 折合</span>${none ? "" : `<small>${renderAmountParts(v.amountParts)}</small>`}</div>
+        <div class="ql-figure"><b>${none ? "—" : `${fmtUsd(v.usd)}${star}`}</b><span>已统计 API 折合</span>${amountNote ? `<small>${amountNote}</small>` : ""}</div>
         <div class="ql-figure"><b>${projected ? `${fmtUsd(v.projectedUsd)}${star}` : "—"}</b><span>${
           projected ? "整周额度约合" : "暂无推算"
         }</span>${basis ? `<small>${esc(basis)}</small>` : ""}</div>
         <div class="ql-figure"><b>${none ? "—" : fmtTokens(v.tokens)}</b><span>已统计 Tokens</span></div>
-        <p class="ql-figures-note">${v.amountParts ? `按官网结算截止时间 ${esc(fmtTime(v.asOf))} 拆分金额。` : ""}未结算金额只含已有 Token 明细的用量，可能还没覆盖全部实时用量。</p>
       </section>`;
   };
 
   const renderNotices = (v) => {
     const notes = [];
     if (v.derived && v.missingWeeklyUsage) {
-      notes.push("官网周记录只有起止时间，已结算额度与各模型占比由 5 小时窗口汇总。");
+      notes.push("官网周记录只有起止时间，由 5 小时窗口补算。");
     } else if (v.derived) {
       notes.push(
         v.current
-          ? "官网历史缺少本周期的每周记录，已结算额度与各模型占比由 5 小时窗口汇总。"
-          : "官网历史缺少这个周期的每周记录，起止时间、已结算额度与各模型占比由 5 小时窗口汇总。",
+          ? "缺少本周期的每周记录，由 5 小时窗口补算。"
+          : "缺少这个周期的每周记录，由 5 小时窗口补算。",
       );
     }
-    if (v.crossesWeek) notes.push("有 5 小时窗口跨了两个周期，按窗口开始时间归属，补算的额度可能有偏差。");
-    if (v.incomplete) notes.push("官网提示部分用量不可用，此周期的数据可能不完整，已结算额度与整周推算可能受影响。");
+    if (v.crossesWeek) notes.push("有 5 小时窗口跨了两个周期，补算可能有偏差。");
+    if (v.incomplete) notes.push("官网提示部分用量不可用，数据可能不完整。");
     if (!v.hasSettled) {
       notes.push(v.current
-        ? "没读到官网的已结算数据，各模型占比按实时比例近似（标 ≈），整周推算会偏低。可以在页面底部导出诊断信息排查。"
-        : "官网没有提供这个周期的周用量，现有的 5 小时窗口也不足以补算。");
+        ? "未读到官网结算历史，模型占比为近似值（≈）。"
+        : "官网未提供周用量，现有 5 小时窗口不足以补算。");
     }
     if (v.current && v.hasSettled && v.settled <= EPS && v.models.length) {
-      notes.push("本周期官网还没结算过，各模型占比先按实时比例近似（标 ≈）。");
+      notes.push("本周期尚未结算，模型占比为近似值（≈）。");
     }
     if (v.estOverflow) {
-      notes.push(`官网结算停在 ${esc(fmtTime(v.asOf))}，之后划入这个周期的每日明细超出单周期上限，中间可能包含尚未进入历史的重置周期；未结算的 Token 和金额可能混有后续周期的用量。`);
+      notes.push(`结算停在 ${esc(fmtTime(v.asOf))}，后续明细超出单周期上限，可能混有之后的重置周期。`);
     }
     if (v.timeSplitDays.length) {
-      notes.push(`${v.timeSplitDays.map((d) => esc(fmtDay(d.key))).join("、")} 跨了两个周期，只能按使用时长粗略拆分，这几天的 Token 和金额是估算。`);
+      notes.push(`${v.timeSplitDays.map((d) => esc(fmtDay(d.key))).join("、")} 跨周期，按时长估算拆分。`);
     }
     if (v.partial) {
       notes.push(
         v.tokens > 0
-          ? "这个周期开头有几天超出了能查到的 30 天明细，Token 和金额不全。"
-          : "这个周期的用量都在能查到的 30 天明细之前，只有官网的额度数据，没有 Token 和金额。",
+          ? "周期开头超出 30 天范围，Token 与金额不全。"
+          : "用量早于 30 天范围，无 Token 与金额明细。",
       );
     }
-    if (v.missingDays) notes.push(`有 ${v.missingDays} 天只有额度数据、没有 Token 明细，这几天不计入金额。`);
-    if (v.unknownModels.length) notes.push(`${v.unknownModels.map(esc).join("、")} 没有公开 API 价格，带 * 的金额只算了其余模型。`);
-    return notes.map((t) => `<p class="ql-notice">${t}</p>`).join("");
+    if (v.missingDays) notes.push(`有 ${v.missingDays} 天缺 Token 明细，未计入金额。`);
+    if (v.unknownModels.length) notes.push(`${v.unknownModels.map(esc).join("、")} 无公开 API 价格，带 * 金额不含该模型。`);
+    return notes.map((t) => `<p class="ql-notice">${ICON.info}<span>${t}</span></p>`).join("");
   };
 
   const modelCalculation = (m) => {
@@ -1401,8 +1463,8 @@
         <div><span>缓存输入</span><b>${fmtTokensAs(m.cached, unit)}</b></div>
         <div><span>输出</span><b>${fmtTokensAs(m.output, unit)}</b></div>
       </div>`;
-    if (m.total <= EPS) return `<p>这个模型的用量发生在没有 Token 明细的日子，算不出金额。</p>`;
-    if (!price) return `${parts}<p>这个模型没有公开 API 价格，不计入金额。</p>`;
+    if (m.total <= EPS) return `<p>无 Token 明细，无法折算金额。</p>`;
+    if (!price) return `${parts}<p>无公开 API 价格，未计入金额。</p>`;
     const line = [
       [m.input, price.input],
       [m.cached, price.cached],
@@ -1411,61 +1473,83 @@
       .map(([t, p]) => `${fmtTokensAs(t, unit)} × $${trim(p, 3)}/M`)
       .join(" + ");
     const notes = [];
-    if (price.multiplier !== 1) notes.push(`${speedLabel(m.speed)} 按 Standard 的 ${trim(price.multiplier, 2)} 倍计价。`);
-    if (m.estimated) notes.push(m.fallback ? "Token 按已知模型的平均费率从当日合计中估算。" : "Token 按各模型费率从当日合计中反推，是估算值。");
-    return `${parts}<p class="ql-calc">${line} = ${fmtUsd(m.usd)}</p>${notes.length ? `<p>${notes.join("")}</p>` : ""}`;
+    if (price.multiplier !== 1) notes.push(`${speedLabel(m.speed)} ${trim(price.multiplier, 2)}× 计价`);
+    if (m.estimated) notes.push(m.fallback ? "Token 按平均费率估算" : "Token 按模型费率反推估算");
+    return `${parts}<p class="ql-calc">${line} = ${fmtUsd(m.usd)}</p>${notes.length ? `<p>${notes.join("，")}</p>` : ""}`;
   };
 
   const modelDetail = (m) => {
-    if (!m.amountParts) return `<p>没有结算截止时间，暂时无法拆分；以下是全部已统计用量。</p>${modelCalculation(m)}`;
-    return m.amountParts.map((part, i) => `<div class="ql-detail-part">
-      <p class="ql-detail-label">${i === 0 ? "已结算时段" : "未结算时段"}</p>
-      ${part.total > EPS || part.credits > EPS ? modelCalculation(part) : "<p>暂无已统计的 Token 或金额。</p>"}
-    </div>`).join("");
+    if (!m.amountParts) return modelCalculation(m);
+    const [settledPart, unsettledPart] = m.amountParts;
+    const hasS = hasAmountPart(settledPart);
+    const hasU = hasAmountPart(unsettledPart);
+    if (hasS && hasU) {
+      return [
+        ["已结算时段", settledPart],
+        ["未结算时段", unsettledPart],
+      ].map(([label, part]) => `<div class="ql-detail-part">
+        <p class="ql-detail-label">${label}</p>
+        ${modelCalculation(part)}
+      </div>`).join("");
+    }
+    if (hasS) return modelCalculation(settledPart);
+    if (hasU) {
+      return `<div class="ql-detail-part">
+        <p class="ql-detail-label">未结算时段</p>
+        ${modelCalculation(unsettledPart)}
+      </div>`;
+    }
+    return modelCalculation(m);
   };
 
   const renderModels = (v) => {
     if (!v.models.length) {
       return `<section class="ql-block"><h3>模型</h3><p class="ql-empty">本周期还没有已统计的用量，通常次日就会出现。</p></section>`;
     }
+    const star = v.unknownModels.length ? "*" : "";
     const approx = (m) => (m.approx ? "≈" : "");
     const quotaLabel = v.quotaApprox ? "估算占周额度" : "已结算周额度";
     const mobileLabel = `<small class="ql-quota-label">${v.quotaApprox ? "估算" : "已结算"}</small>`;
     const unit = tokenUnit(v.tokens);
+    const totalNote = v.tokens > 0 ? renderAmountNote(v.amountParts, true) : "";
     const rows = v.models
       .map(
-        (m, i) => `
+        (m, i) => {
+          const hasUnsettled = !m.amountParts || hasAmountPart(m.amountParts[1]);
+          const note = m.total > EPS && !m.unknownPricing ? renderAmountNote(m.amountParts, true) : "";
+          return `
         <button type="button" class="ql-row" data-row="${i}" aria-expanded="false">
           <span class="ql-dot" style="background:${m.color}"></span>
           <span class="ql-name">${esc(m.model)}${speedLabel(m.speed) ? `<span class="ql-tag">${esc(speedLabel(m.speed))}</span>` : ""}</span>
-          <span class="ql-cell c-quota">${mobileLabel}${m.unsettled ? `<span title="这部分用量还没进官网结算">—</span>` : `${approx(m)}${fmtPct(m.quota)}`}</span>
+          <span class="ql-cell c-quota">${mobileLabel}${m.unsettled ? `<span title="${hasUnsettled ? "这部分用量还没进官网结算" : "官网该周期的限额历史里没有这个模型"}">—</span>` : `${approx(m)}${fmtPct(m.quota)}`}</span>
           <span class="ql-cell c-tok${m.total > EPS ? "" : " is-none"}">${m.total > EPS ? fmtTokensAs(m.total, unit) : "—"}</span>
-          <span class="ql-cell c-usd">${m.total > EPS && !m.unknownPricing ? fmtUsd(m.usd) : "—"}${m.total > EPS && m.amountParts ? `<small>${renderAmountParts(m.amountParts)}</small>` : ""}</span>
+          <span class="ql-cell c-usd">${m.total > EPS && !m.unknownPricing ? fmtUsd(m.usd) : "—"}${note ? `<small>${note}</small>` : ""}</span>
         </button>
-        <div class="ql-detail" data-detail="${i}" hidden>${modelDetail(m)}</div>`,
+        <div class="ql-detail" data-detail="${i}" hidden>${modelDetail(m)}</div>`;
+        },
       )
       .join("");
     return `
       <section class="ql-block">
         <div class="ql-block-head">
           <h3>模型</h3>
-          <p class="ql-hint">${v.quotaApprox ? "占周额度为近似值" : "百分比只计已结算用量"}。${v.amountParts ? "金额下方列出已结算与未结算部分，点一行分别看 Token 和计算。" : "没有结算截止时间，金额暂时无法拆分。点一行看计算。"}</p>
+          <p class="ql-hint">${v.quotaApprox ? "占比为近似值，点一行看计算" : "点一行看计算"}</p>
         </div>
-        <div class="ql-cols"><span></span><span>模型</span><span>${quotaLabel}</span><span>已统计 Tokens</span><span>已统计金额</span></div>
+        <div class="ql-cols"><span></span><span>模型</span><span>${quotaLabel}</span><span>Tokens</span><span>API 折合</span></div>
         <div class="ql-rows">${rows}</div>
         <div class="ql-row ql-row-total">
           <span></span>
           <span class="ql-name">合计</span>
           <span class="ql-cell c-quota">${mobileLabel}${v.quotaApprox ? "≈" : ""}${fmtPct(v.quotaTotal)}</span>
           <span class="ql-cell c-tok${v.tokens > 0 ? "" : " is-none"}">${v.tokens > 0 ? fmtTokensAs(v.tokens, unit) : "—"}</span>
-          <span class="ql-cell c-usd">${v.tokens > 0 ? fmtUsd(v.usd) : "—"}${v.tokens > 0 && v.amountParts ? `<small>${renderAmountParts(v.amountParts)}</small>` : ""}</span>
+          <span class="ql-cell c-usd">${v.tokens > 0 ? `${fmtUsd(v.usd)}${star}` : "—"}${totalNote ? `<small>${totalNote}</small>` : ""}</span>
         </div>
       </section>`;
   };
 
   const fold = (id, title, meta, body, folds) => `
     <details class="ql-fold" data-fold="${id}"${folds[id] ? " open" : ""}>
-      <summary><span>${title}</span>${meta ? `<span class="ql-sum-meta">${meta}</span>` : ""}<span class="ql-chev" aria-hidden="true"></span></summary>
+      <summary><span>${title}</span>${meta ? `<span class="ql-sum-meta">${meta}</span>` : ""}<span class="ql-chev" aria-hidden="true">${ICON.chev}</span></summary>
       <div class="ql-fold-body">${body}</div>
     </details>`;
 
@@ -1476,7 +1560,7 @@
         (p) => `
         <div class="ql-list-row">
           <span class="ql-label">${esc(fmtWindow(p.minutes))}<small>${esc(fmtSpan(p.start, Number.isFinite(p.cutAt) ? p.cutAt : p.end))}</small></span>
-          ${mini(p.used, "var(--ink)")}
+          ${mini(p.used, "var(--text-1)")}
           <span class="ql-val">${fmtPct(p.used)}</span>
           <span class="ql-extra">${
             Number.isFinite(p.cutAt)
@@ -1493,18 +1577,14 @@
       rows.push(`
         <div class="ql-list-row">
           <span class="ql-label">${esc(l.name)}<small>${esc(fmtWindow(l.minutes))}，独立计算</small></span>
-          ${mini(l.used, "var(--ink)")}
+          ${mini(l.used, "var(--text-1)")}
           <span class="ql-val">${fmtPct(l.used)}</span>
           <span class="ql-extra">${Number.isFinite(l.reset) ? `${esc(fmtClock(l.reset))} 重置` : ""}</span>
         </div>`),
     );
     if (!rows.length) return "";
-    const hint = v.periods.length
-      ? `来自官网「套餐用量历史」${Number.isFinite(v.asOf) ? `，结算截至 ${esc(fmtTime(v.asOf))}` : ""}。「数据可能不完整」表示官网提示部分用量不可用，不代表稍后一定会补齐${
-          v.periods.some((p) => Number.isFinite(p.cutAt)) ? "；「已重置」表示额度提前重置，窗口提前结束" : ""
-        }。`
-      : "没读到官网的套餐用量历史，这里只列出单独计算的限额。";
-    const body = `<p class="ql-hint ql-fold-hint">${hint}</p><div class="ql-list ql-list-windows">${rows.join("")}</div>`;
+    const hint = v.periods.length && Number.isFinite(v.asOf) ? `<p class="ql-hint ql-fold-hint">结算截至 ${esc(fmtTime(v.asOf))}</p>` : "";
+    const body = `${hint}<div class="ql-list ql-list-windows">${rows.join("")}</div>`;
     return fold("windows", "额度窗口", `${rows.length} 个`, body, folds);
   };
 
@@ -1524,7 +1604,7 @@
       .join("");
     const top = v.sources[0];
     const meta = top && total > EPS ? `${esc(SOURCE_LABELS[top.key] || top.key)}占 ${fmtPct(top.ratio / total)}` : "";
-    const body = `<p class="ql-hint ql-fold-hint">数值是占周额度的比例。记忆整理这类后台任务同样消耗额度。</p><div class="ql-list ql-list-sources">${rows}</div>`;
+    const body = `<p class="ql-hint ql-fold-hint">占周额度比例</p><div class="ql-list ql-list-sources">${rows}</div>`;
     return fold("sources", "用量来源", meta, body, folds);
   };
 
@@ -1544,12 +1624,11 @@
           ${mini(totalWeight > EPS ? d.weight / totalWeight : 0, "var(--accent)")}
           <span class="ql-val">${totalWeight > EPS ? fmtPct(d.weight / totalWeight) : "—"}</span>
           <span class="ql-extra">${d.missingTokens ? "—" : fmtTokensAs(d.total, unit)}</span>
-          <span class="ql-extra">${d.missingTokens ? "—" : fmtUsd(d.usd)}</span>
+          <span class="ql-extra">${d.missingTokens ? "—" : `${fmtUsd(d.usd)}${d.unknownPricing ? "*" : ""}`}</span>
         </div>`,
       )
       .join("");
-    const shared = v.days.some((d) => d.shared) ? "一天跨两个周期时，只算属于这个周期的部分。" : "";
-    const body = `<p class="ql-hint ql-fold-hint">按 UTC 日期统计；百分比是当天在${v.current ? "本周期" : "这个周期"}已统计用量中的占比。${shared}</p>
+    const body = `<p class="ql-hint ql-fold-hint">按 UTC 日期统计${v.days.some((d) => d.shared) ? "，跨周期日期仅计本周期部分" : ""}</p>
       <div class="ql-list ql-list-days">
         <div class="ql-list-row ql-list-head"><span>日期</span><span></span><span>占比</span><span>Tokens</span><span>折合金额</span></div>
         ${rows}
@@ -1560,7 +1639,7 @@
   const renderMethod = (v, folds) =>
     fold(
       "method",
-      "这些数字怎么来的",
+      "计算说明",
       "",
       `<ul class="ql-method">
         <li>实时已用来自 ChatGPT 的限额接口，随用随变。</li>
@@ -1581,8 +1660,8 @@
 
   const renderFooter = () => `
     <footer class="ql-foot">
-      <span>Codex 额度透镜 ${VERSION}，由 Wren 和 Claude 制作</span>
-      <button type="button" class="ql-link" data-act="diag">导出诊断信息</button>
+      <span>Codex 额度透镜 ${VERSION}，由 Wren 制作</span>
+      <button type="button" class="ql-link" data-act="diag">${ICON.diag}<span>导出诊断信息</span></button>
     </footer>
     <div class="ql-diag-slot"></div>`;
 
@@ -1676,47 +1755,84 @@
       ),
     ];
 
+  const describeBody = (body, maxItems = 3) => {
+    if (body && typeof body === "object" && !Array.isArray(body) && Array.isArray(body.data) && body.data.length > maxItems) {
+      const skipped = body.data.length - maxItems;
+      const tail = body.data.slice(-maxItems).map((x) => describe(x, 1, "data", maxItems));
+      const out = {};
+      Object.entries(body)
+        .slice(0, 40)
+        .forEach(([k, x]) => {
+          out[k] = k === "data" ? [`…前 ${skipped} 项略（共 ${body.data.length} 项）`, ...tail] : describe(x, 1, k, maxItems);
+        });
+      return out;
+    }
+    return describe(body, 0, "", maxItems);
+  };
+
+  const formatSample = (path, body) => {
+    const sample = { path, body: describeBody(body, /plan_limit|reset-credits/.test(path) ? 12 : 3) };
+    // 历史里窗口很多，抽样会漏掉每周窗口，单独列出来
+    if (path.includes("plan_limit_history")) {
+      sample.periodCount = asArray(body?.periods).length;
+      const bp = (v) => (v == null ? null : Math.round(n(v) * 10) / 10);
+      const models = (p) =>
+        Object.fromEntries(
+          asArray(asArray(p?.breakdowns).find((b) => b?.dimension === "model")?.rows).map((r) => [modelName(r?.key), bp(r?.basis_points)]),
+        );
+      const of = (minutes) => asArray(body?.periods).filter((p) => n(p?.window_minutes) === minutes);
+      sample.weekly = of(10080).map((p) => [p.starts_at, p.ends_at, bp(p.used_basis_points), Boolean(p.accounting_complete), models(p)]);
+      sample.short = of(300).map((p) => [p.starts_at, p.ends_at, bp(p.used_basis_points), Boolean(p.accounting_complete), models(p)]);
+    }
+    return sample;
+  };
+
   async function exportDiagnostics(root) {
     const slot = root.querySelector(".ql-diag-slot");
     if (!slot) return;
     slot.innerHTML = `<div class="ql-diag"><p class="ql-hint">正在收集…</p></div>`;
     const paths = backendPaths();
     await resolveAccountId();
-    const probes = [
-      "/backend-api/wham/usage",
-      `/backend-api/wham/usage/plan_limit_history?days=${RANGE_DAYS}`,
+    const extraProbes = [
       "/backend-api/wham/rate-limit-reset-credits",
-      ...[/daily-token-usage-breakdown/, /daily-workspace-usage-counts/, /daily-workspace-user-token-usage-breakdown/]
-        .map((re) => paths.find((p) => re.test(p)))
-        .filter(Boolean),
+      "/backend-api/wham/rate-limit-reset-credits/history",
     ];
-    const queue = [...new Set(probes)];
-    const samples = [];
-    for (let i = 0; i < queue.length; i += 1) {
-      const path = queue[i];
+    const probeFetch = async (path) => {
       try {
-        const body = await api(path);
-        const sample = { path, body: describe(body, 0, "", /plan_limit|reset-credits/.test(path) ? 12 : 3) };
-        // 历史里窗口很多，抽样会漏掉每周窗口，单独列出来
-        if (path.includes("plan_limit_history")) {
-          sample.periodCount = asArray(body?.periods).length;
-          const bp = (v) => v == null ? null : Math.round(n(v) * 10) / 10;
-          const models = (p) =>
-            Object.fromEntries(
-              asArray(asArray(p?.breakdowns).find((b) => b?.dimension === "model")?.rows).map((r) => [modelName(r?.key), bp(r?.basis_points)]),
-            );
-          const of = (minutes) => asArray(body?.periods).filter((p) => n(p?.window_minutes) === minutes);
-          sample.weekly = of(10080).map((p) => [p.starts_at, p.ends_at, bp(p.used_basis_points), Boolean(p.accounting_complete), models(p)]);
-          sample.short = of(300).map((p) => [p.starts_at, p.ends_at, bp(p.used_basis_points), Boolean(p.accounting_complete), models(p)]);
-        }
-        samples.push(sample);
+        return formatSample(path, await api(path));
       } catch (error) {
-        samples.push({ path, error: error.message });
-        if (path.includes(`days=${RANGE_DAYS}`)) queue.push("/backend-api/wham/usage/plan_limit_history?days=7");
+        return { path, error: error.message };
+      }
+    };
+    let samples = [];
+    if (state?.data?.rawSamples) {
+      const reused = state.data.rawSamples.map((s) => (s.error ? { path: s.path, error: s.error } : formatSample(s.path, s.body)));
+      const extras = await Promise.all(extraProbes.map(probeFetch));
+      samples = [...reused, ...extras];
+    } else {
+      const rev = [...paths].reverse();
+      const probes = [
+        "/backend-api/wham/usage",
+        `/backend-api/wham/usage/plan_limit_history?days=${RANGE_DAYS}`,
+        ...extraProbes,
+        ...[/daily-token-usage-breakdown/, /daily-workspace-usage-counts/, /daily-workspace-user-token-usage-breakdown/]
+          .map((re) => rev.find((p) => re.test(p)))
+          .filter(Boolean),
+      ];
+      const queue = [...new Set(probes)];
+      for (let i = 0; i < queue.length; i += 1) {
+        const path = queue[i];
+        try {
+          samples.push(formatSample(path, await api(path)));
+        } catch (error) {
+          samples.push({ path, error: error.message });
+          if (path.includes(`days=${RANGE_DAYS}`)) queue.push("/backend-api/wham/usage/plan_limit_history?days=7");
+        }
       }
     }
     const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
     const round = (v, k = 1) => (Number.isFinite(v) ? Math.round(v * k) / k : null);
+    const small = (v) => (v > EPS && v < 0.01 ? Number(v.toPrecision(2)) : round(v, 100));
     // 有绝对 credits 时换算成 credits，没有时（Team）就是每日明细里的相对值
     const computed = state
       ? (() => {
@@ -1745,7 +1861,7 @@
               const models = {};
               d.models.forEach((m) => {
                 const k = m.speed === "standard" ? m.model : `${m.model}:${m.speed}`;
-                if (m.credits > EPS) models[k] = round(m.credits, 100);
+                if (m.credits > EPS) models[k] = small(m.credits);
               });
               return [d.key, round(unitsOf(d), 100), round(d.absCredits, 10), d.total, models];
             }),
@@ -1767,7 +1883,7 @@
     );
     slot.innerHTML = `
       <div class="ql-diag">
-        <div class="ql-block-head"><h3>诊断信息</h3><button type="button" class="ql-btn" data-act="copy">复制</button></div>
+        <div class="ql-block-head"><h3>诊断信息</h3><button type="button" class="ql-btn" data-act="copy">${ICON.copy}<span>复制</span></button></div>
         <p class="ql-hint">个人信息已打码，可以直接发给开发者。</p>
         <textarea readonly></textarea>
       </div>`;
@@ -1793,326 +1909,414 @@
         ok = false;
       }
     }
-    button.textContent = ok ? "已复制" : "请手动复制";
+    button.innerHTML = ok ? `${ICON.check}<span>已复制</span>` : `<span>请手动复制</span>`;
     setTimeout(() => {
-      button.textContent = "复制";
+      button.innerHTML = `${ICON.copy}<span>复制</span>`;
     }, 1600);
   }
 
 
   const STYLE = `
-#cql-root, #cql-launch {
-  --ink: #1A2130;
-  --muted: #667085;
-  --faint: #9AA1AE;
-  --line: #E7E9EF;
-  --track: #EDF0F5;
-  --sheet: #FFFFFF;
-  --wash: #F5F6F9;
-  --accent: #3554D1;
-  --accent-soft: rgba(53, 84, 209, 0.42);
-  --warn: #8A5300;
-  --warn-bg: #FFF5E3;
-  --shadow: 0 32px 80px -24px rgba(16, 24, 40, 0.38), 0 0 0 1px rgba(16, 24, 40, 0.06);
-  --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
-  --round: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-}
-html.dark #cql-root, html.dark #cql-launch {
-  --ink: #E9ECF2; --muted: #9BA3B4; --faint: #6F7788; --line: #2A2F3A; --track: #272C36;
-  --sheet: #181B22; --wash: #20242D; --accent: #8399FF; --accent-soft: rgba(131, 153, 255, 0.45);
-  --warn: #F2C27A; --warn-bg: #2E2616;
-  --shadow: 0 32px 80px -24px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.07);
+:host {
+  all: initial;
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --r-panel: 12px;
+  --r-launch: 8px;
+  --r-control: 6px;
+  --r-bar: 4px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --bg-panel-solid: #FCFCFD;
+  --bg-panel: rgba(252, 252, 253, 0.88);
+  --bg-head: rgba(252, 252, 253, 0.78);
+  --bg-subtle: rgba(0, 0, 0, 0.03);
+  --bg-hover: rgba(0, 0, 0, 0.06);
+  --bg-track: rgba(0, 0, 0, 0.07);
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --text-1: #17171A;
+  --text-2: rgba(23, 23, 26, 0.64);
+  --text-3: rgba(23, 23, 26, 0.42);
+  --accent: #5E6AD2;
+  --accent-fg: #FFFFFF;
+  --accent-tint: rgba(94, 106, 210, 0.16);
+  --accent-border: rgba(94, 106, 210, 0.36);
+  --warn: #9A5B13;
+  --warn-bg: rgba(217, 119, 6, 0.07);
+  --warn-border: rgba(217, 119, 6, 0.22);
+  --shadow-panel: 0 4px 16px rgba(0, 0, 0, 0.08);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.08);
+  font-family: var(--font-sans);
 }
 @media (prefers-color-scheme: dark) {
-  html:not(.light) #cql-root, html:not(.light) #cql-launch {
-    --ink: #E9ECF2; --muted: #9BA3B4; --faint: #6F7788; --line: #2A2F3A; --track: #272C36;
-    --sheet: #181B22; --wash: #20242D; --accent: #8399FF; --accent-soft: rgba(131, 153, 255, 0.45);
-    --warn: #F2C27A; --warn-bg: #2E2616;
-    --shadow: 0 32px 80px -24px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  :host(:not([data-theme="light"])) {
+    --bg-panel-solid: #16171B;
+    --bg-panel: rgba(22, 23, 27, 0.86);
+    --bg-head: rgba(22, 23, 27, 0.78);
+    --bg-subtle: rgba(255, 255, 255, 0.04);
+    --bg-hover: rgba(255, 255, 255, 0.08);
+    --bg-track: rgba(255, 255, 255, 0.09);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text-1: #ECEEF2;
+    --text-2: rgba(236, 238, 242, 0.64);
+    --text-3: rgba(236, 238, 242, 0.42);
+    --accent: #7C88F5;
+    --accent-fg: #FFFFFF;
+    --accent-tint: rgba(124, 136, 245, 0.22);
+    --accent-border: rgba(124, 136, 245, 0.44);
+    --warn: #E5B567;
+    --warn-bg: rgba(245, 158, 11, 0.09);
+    --warn-border: rgba(245, 158, 11, 0.22);
+    --shadow-panel: 0 6px 20px rgba(0, 0, 0, 0.32);
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
   }
 }
-
-#cql-root {
-  position: fixed; z-index: 2147483647; display: none;
-  left: 50%; top: 24px; width: min(780px, calc(100vw - 24px));
-  max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px);
-  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
-  background: var(--sheet); color: var(--ink); border-radius: 22px; box-shadow: var(--shadow);
-  font-family: var(--sans); font-size: 14px; line-height: 1.5; text-align: left;
-  -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
-  pointer-events: auto !important;
+:host([data-theme="dark"]) {
+  --bg-panel-solid: #16171B;
+  --bg-panel: rgba(22, 23, 27, 0.86);
+  --bg-head: rgba(22, 23, 27, 0.78);
+  --bg-subtle: rgba(255, 255, 255, 0.04);
+  --bg-hover: rgba(255, 255, 255, 0.08);
+  --bg-track: rgba(255, 255, 255, 0.09);
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-1: #ECEEF2;
+  --text-2: rgba(236, 238, 242, 0.64);
+  --text-3: rgba(236, 238, 242, 0.42);
+  --accent: #7C88F5;
+  --accent-fg: #FFFFFF;
+  --accent-tint: rgba(124, 136, 245, 0.22);
+  --accent-border: rgba(124, 136, 245, 0.44);
+  --warn: #E5B567;
+  --warn-bg: rgba(245, 158, 11, 0.09);
+  --warn-border: rgba(245, 158, 11, 0.22);
+  --shadow-panel: 0 6px 20px rgba(0, 0, 0, 0.32);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
 }
-#cql-root * {
+
+*, *::before, *::after {
   box-sizing: border-box; margin: 0; padding: 0; border: 0; background: none;
   font: inherit; color: inherit; letter-spacing: normal; text-transform: none; text-decoration: none;
 }
-#cql-root :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-control); }
+.ql-svg { display: block; width: 16px; height: 16px; flex: none; }
 
-#cql-root .ql-head {
-  position: sticky; top: 0; z-index: 3; display: grid; grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: "title actions" "sub actions"; align-items: start; column-gap: 16px;
-  padding: 22px 28px 12px; background: var(--sheet);
+#cql-root {
+  position: fixed; z-index: 2147483647; display: none;
+  left: 50%; top: 24px; width: min(620px, calc(100vw - 24px));
+  max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px);
+  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+  background: var(--bg-panel-solid); background: var(--bg-panel);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2); backdrop-filter: blur(12px) saturate(1.2);
+  border: 1px solid var(--border-strong); border-radius: var(--r-panel); box-shadow: var(--shadow-panel);
+  color: var(--text-1); font-family: var(--font-sans); font-size: 13px; line-height: 1.5; text-align: left;
+  -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+  pointer-events: auto !important;
 }
-#cql-root .ql-head h2 { grid-area: title; font-size: 17px; font-weight: 650; line-height: 1.3; }
-#cql-root .ql-head p {
-  grid-area: sub; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 2px;
-  color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums;
+
+.ql-head {
+  position: sticky; top: 0; z-index: 3;
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  background: var(--bg-panel-solid); background: var(--bg-head);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2); backdrop-filter: blur(12px) saturate(1.2);
+  border-bottom: 1px solid var(--border);
 }
-#cql-root .ql-actions { grid-area: actions; display: flex; gap: 6px; }
-#cql-root .ql-btn {
-  display: inline-flex; align-items: center; justify-content: center; height: 32px; padding: 0 13px;
-  border-radius: 999px; background: var(--wash); color: var(--ink); font-size: 13px; font-weight: 550; cursor: pointer;
+.ql-head h2 { order: 1; font-size: 14px; font-weight: 600; line-height: 1.4; white-space: nowrap; }
+.ql-head p {
+  order: 2; flex: 1 1 auto; min-width: 0;
+  display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2);
+  color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.ql-mode {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 var(--s-1);
+  border-radius: var(--r-bar); border: 1px solid var(--border); background: var(--bg-subtle);
+  color: var(--text-2); font-size: 11px; line-height: 1;
+}
+.ql-nav { display: inline-flex; align-items: center; gap: var(--s-1); min-width: 0; }
+.ql-nav-label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--s-1); }
+.ql-nav-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; border-radius: var(--r-control);
+  border: 1px solid var(--border); background: transparent; color: var(--text-2); cursor: pointer;
   -webkit-appearance: none; appearance: none;
 }
+.ql-nav-btn:disabled { opacity: 0.35; cursor: default; }
+.ql-actions { order: 3; margin-left: auto; display: flex; align-items: center; gap: var(--s-1); }
+.ql-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: var(--s-1);
+  height: 28px; padding: 0 var(--s-2); border-radius: var(--r-control);
+  border: 1px solid var(--border-strong); background: var(--bg-subtle); color: var(--text-1);
+  font-size: 12px; font-weight: 500; line-height: 1; cursor: pointer;
+  -webkit-appearance: none; appearance: none;
+}
+.ql-btn:disabled { opacity: 0.55; cursor: default; }
+.ql-btn.ql-icon { width: 28px; padding: 0; border-color: var(--border); background: transparent; color: var(--text-2); }
+.ql-btn.is-spinning .ql-svg { animation: ql-spin 0.8s linear infinite; }
+.ql-retry { margin-top: var(--s-4); background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+
 @media (hover: hover) {
-  #cql-root .ql-btn:hover { background: var(--track); }
-  #cql-root button.ql-row:hover { background: var(--wash); }
-  #cql-root .ql-nav-btn:not(:disabled):hover { background: var(--track); }
-  #cql-launch:hover { opacity: 0.92; }
+  .ql-btn:not(:disabled):hover { background: var(--bg-hover); color: var(--text-1); }
+  .ql-retry:not(:disabled):hover { opacity: 0.92; background: var(--accent); color: var(--accent-fg); }
+  .ql-nav-btn:not(:disabled):hover { background: var(--bg-hover); color: var(--text-1); border-color: var(--border-strong); }
+  button.ql-row:hover { background: var(--bg-subtle); }
+  .ql-link:hover { background: var(--bg-subtle); color: var(--text-1); }
+  #cql-launch:hover { border-color: var(--accent-border); background: var(--bg-panel-solid); }
 }
-#cql-root .ql-icon { width: 32px; padding: 0; font-size: 20px; line-height: 1; }
-#cql-root .ql-nav { display: inline-flex; align-items: center; gap: 6px; }
-#cql-root .ql-nav-btn {
-  display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin: -2px 0; padding-bottom: 2px;
-  border-radius: 50%; background: var(--wash); color: var(--ink); font-size: 17px; line-height: 1; cursor: pointer;
-  -webkit-appearance: none; appearance: none;
-}
-#cql-root .ql-nav-btn:disabled { opacity: 0.35; cursor: default; }
-#cql-root .ql-head .ql-tag { margin-left: 6px; }
-#cql-root .ql-retry { margin-top: 16px; }
 
-#cql-root .ql-hero { padding: 10px 28px 24px; }
-#cql-root .ql-top { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 6px 20px; }
-#cql-root .ql-num {
-  font-family: var(--round); font-size: 76px; font-weight: 600; line-height: 0.92;
-  letter-spacing: -0.04em; font-variant-numeric: tabular-nums;
-}
-#cql-root .ql-num small { margin-left: 3px; font-size: 32px; font-weight: 500; letter-spacing: 0; color: var(--muted); }
-#cql-root .ql-top-text { flex: 1 1 260px; padding-bottom: 6px; }
-#cql-root .ql-lead { font-size: 15px; font-weight: 600; }
-#cql-root .ql-pace { margin-top: 2px; max-width: 34em; color: var(--muted); font-size: 13.5px; }
+.ql-hero { padding: var(--s-4); }
+.ql-top { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--s-1) var(--s-4); }
+.ql-num { font-size: 36px; font-weight: 600; line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.ql-num small { margin-left: 2px; font-size: 16px; font-weight: 500; letter-spacing: 0; color: var(--text-2); }
+.ql-top-text { flex: 1 1 220px; min-width: 0; }
+.ql-lead { font-size: 13px; font-weight: 600; color: var(--text-1); }
+.ql-pace { margin-top: var(--s-1); color: var(--text-2); font-size: 12px; line-height: 1.45; }
 
-#cql-root .ql-bar { position: relative; height: 18px; margin-top: 24px; border-radius: 9px; background: var(--track); }
-#cql-root .ql-fill {
-  position: absolute; inset: 0; display: flex; gap: 2px; overflow: hidden; border-radius: 9px;
-  animation: ql-reveal 0.9s cubic-bezier(0.22, 1, 0.36, 1) both;
+.ql-bar { position: relative; height: 8px; margin-top: var(--s-4); border-radius: var(--r-bar); background: var(--bg-track); }
+.ql-fill {
+  position: absolute; inset: 0; display: flex; gap: 1px; overflow: hidden; border-radius: var(--r-bar);
+  animation: ql-reveal 0.8s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-#cql-root .ql-seg { flex: none; height: 100%; min-width: 3px; }
-#cql-root .ql-seg-minor { background: var(--faint); }
-#cql-root .ql-seg-pending { background: repeating-linear-gradient(-45deg, var(--accent-soft) 0 3px, transparent 3px 7px); }
-#cql-root .ql-bar-loading { margin-top: 18px; }
-#cql-root .ql-bar-loading .ql-fill { width: 30%; background: var(--line); animation: ql-pulse 1.2s ease-in-out infinite alternate; }
-#cql-root .ql-marker {
-  position: absolute; top: -6px; bottom: -6px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--ink);
+.ql-seg { flex: none; height: 100%; min-width: 2px; }
+.ql-seg-minor { background: var(--text-3); }
+.ql-seg-pending { background: var(--accent-tint); box-shadow: inset 0 0 0 1px var(--accent-border); }
+.ql-bar-loading { margin-top: var(--s-3); }
+.ql-bar-loading .ql-fill { width: 32%; background: var(--border-strong); animation: ql-pulse 1.2s ease-in-out infinite alternate; }
+.ql-marker {
+  position: absolute; top: -4px; bottom: -4px; width: 1.5px; margin-left: -0.75px; border-radius: 1px; background: var(--text-1);
 }
-#cql-root .ql-marker-label {
-  position: absolute; top: 100%; margin-top: 9px; transform: translateX(-50%);
-  white-space: nowrap; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+.ql-marker-label {
+  position: absolute; top: 100%; margin-top: var(--s-2); transform: translateX(-50%);
+  white-space: nowrap; color: var(--text-3); font-size: 11px; line-height: 1.2; font-variant-numeric: tabular-nums;
 }
-#cql-root .ql-marker-label.is-start { transform: translateX(-2px); }
-#cql-root .ql-marker-label.is-end { transform: translateX(calc(-100% + 2px)); }
+.ql-marker-label.is-start { transform: translateX(0); }
+.ql-marker-label.is-end { transform: translateX(-100%); }
 
-#cql-root .ql-legend { display: flex; flex-wrap: wrap; gap: 8px 26px; margin-top: 20px; }
-#cql-root .ql-has-marker + .ql-legend { margin-top: 38px; }
-#cql-root .ql-key { display: flex; align-items: baseline; gap: 7px; color: var(--muted); font-size: 13px; }
-#cql-root .ql-key b { color: var(--ink); font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
-#cql-root .ql-key-note { color: var(--faint); font-size: 12px; }
-#cql-root .ql-swatch { flex: none; align-self: center; width: 14px; height: 8px; border-radius: 3px; }
-#cql-root .ql-swatch-pending { background: repeating-linear-gradient(-45deg, var(--accent-soft) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px var(--accent-soft); }
-#cql-root .ql-swatch-empty { background: var(--track); box-shadow: inset 0 0 0 1px var(--line); }
+.ql-legend { display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-4); margin-top: var(--s-3); }
+.ql-has-marker + .ql-legend { margin-top: 28px; }
+.ql-key { display: flex; align-items: center; gap: var(--s-1); color: var(--text-2); font-size: 12px; }
+.ql-key b { color: var(--text-1); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ql-key-note { color: var(--text-3); font-size: 11px; }
+.ql-swatch { flex: none; width: 8px; height: 8px; border-radius: 2px; margin-right: 2px; }
+.ql-swatch-settled { background: var(--accent); }
+.ql-swatch-pending { background: var(--accent-tint); box-shadow: inset 0 0 0 1px var(--accent-border); }
+.ql-swatch-empty { background: var(--bg-track); box-shadow: inset 0 0 0 1px var(--border-strong); }
 
-#cql-root .ql-short {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-top: 18px; padding-top: 16px;
-  border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
+.ql-short {
+  display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2) var(--s-3);
+  margin-top: var(--s-3); padding-top: var(--s-3);
+  border-top: 1px solid var(--border); color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums;
 }
-#cql-root .ql-short b { color: var(--ink); font-weight: 600; }
-#cql-root .ql-short .ql-mini { width: 120px; }
-#cql-root .ql-mini { position: relative; display: block; height: 6px; overflow: hidden; border-radius: 3px; background: var(--track); }
-#cql-root .ql-mini i { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 3px; background: var(--ink); }
+.ql-short b { color: var(--text-1); font-weight: 600; }
+.ql-short .ql-mini { width: 104px; }
+.ql-mini { position: relative; display: block; height: 4px; overflow: hidden; border-radius: 2px; background: var(--bg-track); }
+.ql-mini i { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 2px; background: var(--text-1); }
 
-#cql-root .ql-figures {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0 28px;
-  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+.ql-figures {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
 }
-#cql-root .ql-figure { padding: 16px 0 15px; }
-#cql-root .ql-figure + .ql-figure { padding-left: 20px; border-left: 1px solid var(--line); }
-#cql-root .ql-figure b {
-  display: block; font-family: var(--round); font-size: 25px; font-weight: 600; line-height: 1.2;
+.ql-figure { padding: var(--s-3) var(--s-4); min-width: 0; }
+.ql-figure + .ql-figure { border-left: 1px solid var(--border); }
+.ql-figure b {
+  display: block; font-size: 18px; font-weight: 600; line-height: 1.25;
   letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
 }
-#cql-root .ql-figure span { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; }
-#cql-root .ql-figure small { display: block; margin: 6px 8px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
-#cql-root .ql-amount-part { display: inline-block; max-width: 100%; }
-#cql-root .ql-figure .ql-amount-part { display: inline-block; margin: 0; font-size: inherit; }
-#cql-root .ql-figures-note { grid-column: 1 / -1; margin: 0 0 14px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.ql-figure span { display: block; margin-top: var(--s-1); color: var(--text-2); font-size: 11px; }
+.ql-figure small { display: block; margin-top: var(--s-1); color: var(--text-3); font-size: 11px; line-height: 1.4; }
+.ql-amount-part { display: inline-block; max-width: 100%; }
 
-#cql-root .ql-notice { margin: 14px 28px 0; padding: 10px 14px; border-radius: 12px; background: var(--warn-bg); color: var(--warn); font-size: 13px; }
+.ql-notice {
+  display: flex; align-items: flex-start; gap: var(--s-2);
+  margin: var(--s-3) var(--s-4) 0; padding: var(--s-2) var(--s-3);
+  border-radius: var(--r-control); border: 1px solid var(--warn-border);
+  background: var(--warn-bg); color: var(--warn); font-size: 12px; line-height: 1.45;
+}
+.ql-notice + .ql-notice { margin-top: var(--s-2); }
+.ql-notice .ql-svg { margin-top: 1px; }
 
-#cql-root .ql-block { padding: 26px 28px 8px; }
-#cql-root .ql-block-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 10px; }
-#cql-root .ql-block h3, #cql-root .ql-diag h3 { font-size: 15px; font-weight: 650; }
-#cql-root .ql-hint { color: var(--muted); font-size: 12.5px; }
-#cql-root .ql-empty { margin-top: 8px; color: var(--muted); }
+.ql-block { padding: var(--s-4) var(--s-4) var(--s-2); }
+.ql-block-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--s-1) var(--s-4); margin-bottom: var(--s-2); }
+.ql-block h3, .ql-diag h3 { font-size: 14px; font-weight: 600; line-height: 1.4; }
+.ql-hint { color: var(--text-3); font-size: 11px; line-height: 1.4; }
+.ql-empty { margin-top: var(--s-2); color: var(--text-2); font-size: 12px; }
 
-#cql-root .ql-cols, #cql-root .ql-row {
-  display: grid; grid-template-columns: 12px minmax(0, 1fr) 82px 88px 126px; align-items: center; column-gap: 14px;
+.ql-cols, .ql-row {
+  display: grid; grid-template-columns: 8px minmax(0, 1fr) 76px 76px 104px; align-items: center; column-gap: var(--s-3);
 }
-#cql-root .ql-cols { padding: 0 10px 6px; color: var(--faint); font-size: 12px; }
-#cql-root .ql-cols span:nth-child(n + 3) { text-align: right; }
-#cql-root .ql-row {
-  width: 100%; padding: 11px 10px; border-radius: 12px; text-align: left; cursor: pointer;
-  font-variant-numeric: tabular-nums; -webkit-appearance: none; appearance: none;
+.ql-cols { padding: 0 var(--s-2) var(--s-1); color: var(--text-3); font-size: 11px; }
+.ql-cols span:nth-child(n + 3) { text-align: right; }
+.ql-row {
+  width: 100%; padding: var(--s-2); border-radius: var(--r-control); text-align: left; cursor: pointer;
+  font-size: 13px; font-variant-numeric: tabular-nums; -webkit-appearance: none; appearance: none;
 }
-#cql-root .ql-row[aria-expanded="true"] { background: var(--wash); }
-#cql-root .ql-row-total { margin-top: 4px; border-top: 1px solid var(--line); border-radius: 0; cursor: default; font-weight: 600; }
-#cql-root .ql-dot { width: 10px; height: 10px; border-radius: 50%; }
-#cql-root .ql-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
-#cql-root .ql-tag {
-  display: inline-block; margin-left: 8px; padding: 0 7px; border-radius: 999px; background: var(--track);
-  color: var(--muted); font-size: 11.5px; font-weight: 550; line-height: 18px; vertical-align: 1px;
+.ql-row[aria-expanded="true"] { background: var(--bg-subtle); }
+.ql-row-total { margin-top: var(--s-1); border-top: 1px solid var(--border); border-radius: 0; cursor: default; font-weight: 600; }
+.ql-dot { width: 8px; height: 8px; border-radius: 50%; }
+.ql-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.ql-tag {
+  display: inline-block; margin-left: var(--s-2); padding: 0 var(--s-1); border-radius: var(--r-bar);
+  border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text-2);
+  font-size: 11px; font-weight: 500; line-height: 18px; vertical-align: 1px;
 }
-#cql-root .ql-cell { text-align: right; }
-#cql-root .c-quota { font-weight: 650; }
-#cql-root .ql-quota-label { display: none; }
-#cql-root .c-tok, #cql-root .c-usd { color: var(--muted); }
-#cql-root .c-usd small { display: block; max-width: 126px; margin: 4px 0 0 auto; color: var(--muted); font-size: 11px; font-weight: 400; line-height: 1.6; }
-#cql-root .ql-row-total .c-tok, #cql-root .ql-row-total .c-usd { color: var(--ink); }
-#cql-root .ql-detail { margin: 0 10px 10px 36px; padding: 6px 0 8px; color: var(--muted); font-size: 13px; }
-#cql-root .ql-detail[hidden] { display: none; }
-#cql-root .ql-detail p + p { margin-top: 4px; }
-#cql-root .ql-detail-part + .ql-detail-part { margin-top: 14px; }
-#cql-root .ql-detail-label { margin-bottom: 8px; color: var(--ink); font-weight: 600; }
-#cql-root .ql-parts { display: flex; flex-wrap: wrap; gap: 6px 26px; margin-bottom: 8px; }
-#cql-root .ql-parts span { display: block; font-size: 12px; }
-#cql-root .ql-parts b { display: block; color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
-#cql-root .ql-calc { color: var(--ink); font-variant-numeric: tabular-nums; }
+.ql-cell { text-align: right; }
+.c-quota { font-weight: 600; }
+.ql-quota-label { display: none; }
+.c-tok, .c-usd { color: var(--text-2); }
+.c-usd small { display: block; max-width: 104px; margin: 2px 0 0 auto; color: var(--text-3); font-size: 11px; font-weight: 400; line-height: 1.4; white-space: nowrap; }
+.ql-row-total .c-tok, .ql-row-total .c-usd { color: var(--text-1); }
+.ql-detail {
+  margin: var(--s-1) var(--s-2) var(--s-2) var(--s-3);
+  padding: var(--s-2) 0 var(--s-2) var(--s-3);
+  border-left: 1px solid var(--border-strong); color: var(--text-2); font-size: 12px;
+}
+.ql-detail[hidden] { display: none; }
+.ql-detail p + p { margin-top: var(--s-1); }
+.ql-detail-part + .ql-detail-part { margin-top: var(--s-3); }
+.ql-detail-label { margin-bottom: var(--s-1); color: var(--text-1); font-weight: 600; }
+.ql-parts { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-4); margin-bottom: var(--s-2); }
+.ql-parts span { display: block; font-size: 11px; color: var(--text-3); }
+.ql-parts b { display: block; color: var(--text-1); font-weight: 600; font-size: 12px; font-variant-numeric: tabular-nums; }
+.ql-calc { color: var(--text-1); font-variant-numeric: tabular-nums; }
 
-#cql-root .ql-folds { margin-top: 18px; }
-#cql-root .ql-fold { margin: 0 28px; border-top: 1px solid var(--line); }
-#cql-root .ql-fold > summary {
-  display: flex; align-items: center; gap: 12px; padding: 15px 0; list-style: none; cursor: pointer;
-  font-size: 15px; font-weight: 650;
+.ql-folds { margin-top: var(--s-2); }
+.ql-fold { padding: 0 var(--s-4); border-top: 1px solid var(--border); }
+.ql-fold > summary {
+  display: flex; align-items: center; gap: var(--s-2); padding: var(--s-3) 0;
+  list-style: none; cursor: pointer; font-size: 14px; font-weight: 600;
 }
-#cql-root .ql-fold > summary::-webkit-details-marker { display: none; }
-#cql-root .ql-sum-meta { margin-left: auto; color: var(--muted); font-size: 12.5px; font-weight: 400; }
-#cql-root .ql-chev {
-  flex: none; width: 7px; height: 7px; margin: -3px 4px 0 0; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted);
-  transform: rotate(45deg); transition: transform 0.2s ease;
-}
-#cql-root .ql-sum-meta + .ql-chev { margin-left: 0; }
-#cql-root .ql-fold > summary > span:first-child + .ql-chev { margin-left: auto; }
-#cql-root .ql-fold[open] .ql-chev { margin-top: 3px; transform: rotate(225deg); }
-#cql-root .ql-fold-body { padding-bottom: 18px; }
-#cql-root .ql-fold-hint { margin-bottom: 8px; }
+.ql-fold > summary::-webkit-details-marker { display: none; }
+.ql-sum-meta { margin-left: auto; color: var(--text-3); font-size: 12px; font-weight: 400; }
+.ql-chev { display: inline-flex; color: var(--text-3); transition: transform 0.16s ease; }
+.ql-fold > summary > span:first-child + .ql-chev { margin-left: auto; }
+.ql-fold[open] .ql-chev { transform: rotate(180deg); }
+.ql-fold-body { padding-bottom: var(--s-3); }
+.ql-fold-hint { margin-bottom: var(--s-2); }
 
-#cql-root .ql-list-row {
-  display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(70px, 1fr) 64px 72px; align-items: center; gap: 14px;
-  padding: 8px 0; font-size: 13px; font-variant-numeric: tabular-nums;
+.ql-list-row {
+  display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(60px, 1fr) 56px 72px; align-items: center; gap: var(--s-3);
+  padding: var(--s-1) 0; font-size: 12px; font-variant-numeric: tabular-nums;
 }
-#cql-root .ql-list-windows .ql-list-row { grid-template-columns: minmax(0, 1.4fr) minmax(70px, 1fr) 64px 112px; }
-#cql-root .ql-list-days .ql-list-row { grid-template-columns: 92px minmax(60px, 1fr) 60px 70px 76px; }
-#cql-root .ql-list-head { padding-bottom: 2px; color: var(--faint); font-size: 12px; }
-#cql-root .ql-list-head span:nth-child(n + 3) { text-align: right; }
-#cql-root .ql-label { min-width: 0; font-weight: 550; }
-#cql-root .ql-label small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; font-weight: 400; }
-#cql-root .ql-val { text-align: right; font-weight: 650; }
-#cql-root .ql-extra { text-align: right; white-space: nowrap; color: var(--muted); }
-#cql-root .ql-window-incomplete { display: block; font-size: 12px; }
-#cql-root .ql-list-row.is-current .ql-label { color: var(--accent); }
-#cql-root .ql-method { padding-left: 1.1em; color: var(--muted); font-size: 13px; max-width: 46em; }
-#cql-root .ql-method li + li { margin-top: 4px; }
+.ql-list-windows .ql-list-row { grid-template-columns: minmax(0, 1.4fr) minmax(60px, 1fr) 56px 104px; }
+.ql-list-days .ql-list-row { grid-template-columns: 80px minmax(48px, 1fr) 56px 68px 72px; }
+.ql-list-head { padding-bottom: var(--s-1); color: var(--text-3); font-size: 11px; }
+.ql-list-head span:nth-child(n + 3) { text-align: right; }
+.ql-label { min-width: 0; font-weight: 500; color: var(--text-1); }
+.ql-label small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11px; font-weight: 400; }
+.ql-val { text-align: right; font-weight: 600; color: var(--text-1); }
+.ql-extra { text-align: right; white-space: nowrap; color: var(--text-2); }
+.ql-window-incomplete { display: block; font-size: 11px; color: var(--warn); }
+.ql-list-row.is-current .ql-label { color: var(--accent); }
+.ql-method { padding-left: var(--s-4); color: var(--text-2); font-size: 12px; line-height: 1.55; max-width: 48em; }
+.ql-method li + li { margin-top: var(--s-1); }
 
-#cql-root .ql-foot {
-  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px;
-  margin-top: 6px; padding: 16px 28px 22px; border-top: 1px solid var(--line); color: var(--faint); font-size: 12px;
+.ql-foot {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--s-2) var(--s-4);
+  padding: var(--s-3) var(--s-4); border-top: 1px solid var(--border); color: var(--text-3); font-size: 11px;
 }
-#cql-root .ql-link { color: var(--muted); font-size: 12px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
-#cql-root .ql-diag { padding: 0 28px 26px; }
-#cql-root .ql-diag textarea {
-  display: block; width: 100%; height: 240px; margin-top: 10px; padding: 12px; border-radius: 12px;
-  background: var(--wash); color: var(--ink); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+.ql-link {
+  display: inline-flex; align-items: center; gap: var(--s-1); padding: var(--s-1) var(--s-2);
+  border-radius: var(--r-control); color: var(--text-2); font-size: 12px; cursor: pointer;
+}
+.ql-diag { padding: 0 var(--s-4) var(--s-4); }
+.ql-diag textarea {
+  display: block; width: 100%; height: 220px; margin-top: var(--s-2); padding: var(--s-3);
+  border-radius: var(--r-control); border: 1px solid var(--border-strong); background: var(--bg-subtle);
+  color: var(--text-1); font: 11.5px/1.5 var(--font-mono);
   resize: vertical; -webkit-user-select: text; user-select: text;
 }
 
 #cql-launch {
-  position: fixed; right: 20px; bottom: 20px; z-index: 2147483646; display: none; align-items: center; gap: 9px;
-  height: 40px; margin: 0; padding: 0 16px 0 14px; border: 0; border-radius: 999px;
-  background: var(--ink); color: var(--sheet); box-shadow: 0 12px 30px -10px rgba(16, 24, 40, 0.5);
-  font: 600 13.5px/1 var(--sans); cursor: pointer; pointer-events: auto !important;
+  position: fixed; right: 16px; bottom: 16px; z-index: 2147483646; display: none; align-items: center; gap: var(--s-2);
+  height: 32px; padding: 0 var(--s-3) 0 var(--s-2); border-radius: var(--r-launch);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel-solid); background: var(--bg-panel);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2); backdrop-filter: blur(12px) saturate(1.2);
+  color: var(--text-1); box-shadow: var(--shadow-sm);
+  font: 500 13px/1 var(--font-sans); cursor: pointer; pointer-events: auto !important;
   -webkit-appearance: none; appearance: none;
 }
-#cql-launch:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-#cql-launch .ql-glyph { position: relative; display: block; width: 20px; height: 8px; border-radius: 3px; box-shadow: inset 0 0 0 1.5px currentColor; }
-#cql-launch .ql-glyph i { position: absolute; top: 0; bottom: 0; left: 0; width: 58%; border-radius: 3px; background: currentColor; }
 
 @keyframes ql-reveal { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
-@keyframes ql-pulse { from { opacity: 0.5; } to { opacity: 1; } }
+@keyframes ql-pulse { from { opacity: 0.45; } to { opacity: 1; } }
+@keyframes ql-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 #cql-root.ql-static .ql-fill { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  #cql-root .ql-fill, #cql-root .ql-bar-loading .ql-fill { animation: none; }
-  #cql-root .ql-chev { transition: none; }
+  .ql-fill, .ql-bar-loading .ql-fill, .ql-btn.is-spinning .ql-svg { animation: none; }
+  .ql-chev { transition: none; }
 }
 
 @media (max-width: 600px) {
-  #cql-root { border-radius: 18px; font-size: 13.5px; }
-  #cql-root .ql-head { grid-template-areas: "title actions" "sub sub"; padding: 18px 18px 10px; }
-  #cql-root .ql-head h2 { align-self: center; }
-  #cql-root .ql-head p { margin-top: 8px; }
-  #cql-root .ql-mode { display: none; }
-  #cql-root .ql-nav-btn { width: 28px; height: 28px; }
-  #cql-root .ql-hero { padding: 6px 18px 20px; }
-  #cql-root .ql-num { font-size: 62px; }
-  #cql-root .ql-num small { font-size: 26px; }
-  #cql-root .ql-legend { gap: 8px 18px; }
-  #cql-root .ql-figures { margin: 0 18px; }
-  #cql-root .ql-figure + .ql-figure { padding-left: 12px; }
-  #cql-root .ql-figure b { font-size: 20px; }
-  #cql-root .ql-figure span { font-size: 11.5px; }
-  #cql-root .ql-notice { margin: 12px 18px 0; }
-  #cql-root .ql-block { padding: 22px 18px 6px; }
-  #cql-root .ql-cols { display: none; }
-  #cql-root .ql-row {
-    grid-template-columns: 12px minmax(0, 1fr) auto; grid-template-areas: "dot name quota" ". tok usd";
-    row-gap: 1px; column-gap: 10px; padding: 10px 8px;
+  .ql-head { padding: var(--s-3); gap: var(--s-2); }
+  .ql-actions { order: 2; }
+  .ql-head p { order: 3; flex: 1 0 100%; }
+  .ql-mode { display: none; }
+  .ql-nav-btn { width: 28px; height: 28px; }
+  .ql-hero { padding: var(--s-3); }
+  .ql-num { font-size: 32px; }
+  .ql-num small { font-size: 14px; }
+  .ql-legend { gap: var(--s-2) var(--s-3); }
+  .ql-figure { padding: var(--s-3); }
+  .ql-figure b { font-size: 16px; }
+  .ql-notice { margin: var(--s-2) var(--s-3) 0; }
+  .ql-block { padding: var(--s-3) var(--s-3) var(--s-2); }
+  .ql-cols { display: none; }
+  .ql-row {
+    grid-template-columns: 8px minmax(0, 1fr) auto; grid-template-areas: "dot name quota" ". tok usd";
+    row-gap: 4px; column-gap: var(--s-2); padding: var(--s-2);
   }
-  #cql-root .ql-dot { grid-area: dot; }
-  #cql-root .ql-name { grid-area: name; }
-  #cql-root .c-quota { grid-area: quota; }
-  #cql-root .ql-quota-label { display: inline; margin-right: 4px; color: var(--muted); font-size: 11px; font-weight: 400; }
-  #cql-root .c-tok { grid-area: tok; text-align: left; font-size: 12.5px; }
-  #cql-root .c-tok::after { content: " tokens"; }
-  #cql-root .c-tok.is-none::after { content: none; }
-  #cql-root .c-usd { grid-area: usd; font-size: 12.5px; }
-  #cql-root .ql-row-total > span:first-child { display: none; }
-  #cql-root .ql-detail { margin: 0 8px 8px 30px; }
-  #cql-root .ql-fold { margin: 0 18px; }
-  #cql-root .ql-list-row, #cql-root .ql-list-windows .ql-list-row, #cql-root .ql-list-days .ql-list-row {
-    grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "label val extra" "bar bar bar"; gap: 4px 12px;
+  .ql-dot { grid-area: dot; }
+  .ql-name { grid-area: name; }
+  .c-quota { grid-area: quota; }
+  .ql-quota-label { display: inline; margin-right: var(--s-1); color: var(--text-3); font-size: 11px; font-weight: 400; }
+  .c-tok { grid-area: tok; text-align: left; font-size: 12px; }
+  .c-tok::after { content: " tokens"; }
+  .c-tok.is-none::after { content: none; }
+  .c-usd { grid-area: usd; font-size: 12px; }
+  .ql-row-total > span:first-child { display: none; }
+  .ql-detail { margin: var(--s-1) var(--s-2) var(--s-2) var(--s-3); }
+  .ql-fold { padding: 0 var(--s-3); }
+  .ql-list-row, .ql-list-windows .ql-list-row, .ql-list-days .ql-list-row {
+    grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "label val extra" "bar bar bar"; gap: var(--s-1) var(--s-3);
   }
-  #cql-root .ql-list-row > :nth-child(1) { grid-area: label; }
-  #cql-root .ql-list-row > :nth-child(2) { grid-area: bar; }
-  #cql-root .ql-list-row > :nth-child(3) { grid-area: val; }
-  #cql-root .ql-list-row > :nth-child(4) { grid-area: extra; }
-  #cql-root .ql-list-days .ql-list-row { grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-areas: "label val extra usd" "bar bar bar bar"; }
-  #cql-root .ql-list-days .ql-list-row > :nth-child(5) { grid-area: usd; }
-  #cql-root .ql-list-head { display: none; }
-  #cql-root .ql-foot { padding: 14px 18px 20px; }
-  #cql-root .ql-diag { padding: 0 18px 22px; }
-  #cql-launch { right: 14px; bottom: 14px; }
+  .ql-list-row > :nth-child(1) { grid-area: label; }
+  .ql-list-row > :nth-child(2) { grid-area: bar; }
+  .ql-list-row > :nth-child(3) { grid-area: val; }
+  .ql-list-row > :nth-child(4) { grid-area: extra; }
+  .ql-list-days .ql-list-row { grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-areas: "label val extra usd" "bar bar bar bar"; }
+  .ql-list-days .ql-list-row > :nth-child(5) { grid-area: usd; }
+  .ql-list-head { display: none; }
+  .ql-foot { padding: var(--s-3); }
+  .ql-diag { padding: 0 var(--s-3) var(--s-3); }
+  #cql-launch { right: 12px; bottom: 12px; }
 }
 `;
 
 
   const isTargetPage = () => TARGET_PATHS.some((p) => location.pathname.startsWith(p));
+  const getHost = () => document.getElementById("cql-host");
+  const getPanel = () => getHost()?.shadowRoot?.getElementById("cql-root") || null;
+  const syncTheme = (host) => {
+    if (!host) return;
+    const cl = document.documentElement.classList;
+    if (cl.contains("dark")) host.dataset.theme = "dark";
+    else if (cl.contains("light")) host.dataset.theme = "light";
+    else delete host.dataset.theme;
+  };
 
   const fitPanel = () => {
-    const root = document.getElementById("cql-root");
+    const root = getPanel();
     if (!root || root.style.display !== "block") return;
     const vv = window.visualViewport;
     const vw = vv ? vv.width : document.documentElement.clientWidth;
     const vh = vv ? vv.height : window.innerHeight;
     const margin = vw <= 600 ? 8 : 24;
-    const width = Math.min(780, vw - margin * 2);
+    const width = Math.min(620, vw - margin * 2);
     Object.assign(root.style, {
       left: `${(vv ? vv.offsetLeft : 0) + (vw - width) / 2}px`,
       top: `${(vv ? vv.offsetTop : 0) + margin}px`,
@@ -2131,17 +2335,30 @@ html.dark #cql-root, html.dark #cql-launch {
 
   // 从按钮打开时回到当前周期；点「刷新」时停在正在看的那个周期
   async function open(keep) {
-    const root = document.getElementById("cql-root");
+    syncTheme(getHost());
+    const root = getPanel();
     if (!root || loading) return;
     loading = true;
-    const keepStart = keep === true && state ? state.data.cycles[state.index]?.start : NaN;
+    const isRefresh = keep === true;
+    const keepStart = isRefresh && state ? state.data.cycles[state.index]?.start : NaN;
     root.style.display = "block";
-    root.classList.remove("ql-static");
-    root.innerHTML = renderLoading();
+    if (state) {
+      if (!isRefresh) state.index = 0;
+      root.classList.add("ql-static");
+      renderState(root);
+      const btn = root.querySelector('[data-act="refresh"]');
+      if (btn) {
+        btn.disabled = true;
+        btn.classList.add("is-spinning");
+      }
+    } else {
+      root.classList.remove("ql-static");
+      root.innerHTML = renderLoading();
+    }
     fitPanel();
-    root.scrollTop = 0;
+    if (!isRefresh) root.scrollTop = 0;
     try {
-      const data = await load();
+      const data = await load(isRefresh);
       state = { data, index: Math.max(0, data.cycles.findIndex((c) => Math.abs(c.start - keepStart) < 60000)) };
       renderState(root);
     } catch (error) {
@@ -2154,7 +2371,7 @@ html.dark #cql-root, html.dark #cql-launch {
   }
 
   const close = () => {
-    const root = document.getElementById("cql-root");
+    const root = getPanel();
     if (root) root.style.display = "none";
   };
 
@@ -2202,18 +2419,34 @@ html.dark #cql-root, html.dark #cql-launch {
   const ensureUI = () => {
     if (!document.body) return;
 
-    let launch = document.getElementById("cql-launch");
+    let host = getHost();
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "cql-host";
+      host.style.cssText = "all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;display:block;";
+      document.body.appendChild(host);
+    }
+    syncTheme(host);
+
+    const shadow = host.shadowRoot || host.attachShadow({ mode: "open" });
+    if (!shadow.querySelector("style")) {
+      const style = document.createElement("style");
+      style.textContent = STYLE;
+      shadow.appendChild(style);
+    }
+
+    let launch = shadow.getElementById("cql-launch");
     if (!launch) {
       launch = document.createElement("button");
       launch.id = "cql-launch";
       launch.type = "button";
-      launch.innerHTML = `<span class="ql-glyph" aria-hidden="true"><i></i></span><span>Codex 额度</span>`;
+      launch.innerHTML = `${ICON.launch}<span>Codex 额度</span>`;
       launch.addEventListener("click", open);
       isolate(launch);
-      document.body.appendChild(launch);
+      shadow.appendChild(launch);
     }
 
-    let root = document.getElementById("cql-root");
+    let root = shadow.getElementById("cql-root");
     if (!root) {
       root = document.createElement("div");
       root.id = "cql-root";
@@ -2222,17 +2455,13 @@ html.dark #cql-root, html.dark #cql-launch {
       root.addEventListener("click", onRootClick);
       root.addEventListener("toggle", onRootToggle, true);
       isolate(root);
-      document.body.appendChild(root);
+      shadow.appendChild(root);
     }
 
     const onTarget = isTargetPage();
     launch.style.display = onTarget ? "inline-flex" : "none";
     if (!onTarget) root.style.display = "none";
   };
-
-  const style = document.createElement("style");
-  style.textContent = STYLE;
-  (document.head || document.documentElement).appendChild(style);
 
   try {
     performance.setResourceTimingBufferSize?.(2000);
@@ -2244,7 +2473,18 @@ html.dark #cql-root, html.dark #cql-launch {
   window.visualViewport?.addEventListener("scroll", fitPanel);
   window.addEventListener("resize", fitPanel);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") close();
+    const root = getPanel();
+    if (!root || root.style.display !== "block") return;
+    if (event.key === "Escape") {
+      close();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.composedPath?.()[0] || event.target;
+    if (target && /INPUT|TEXTAREA|SELECT/.test(target.tagName || "") || target?.isContentEditable) return;
+    if (event.key === "ArrowLeft") showCycle(root, "older");
+    else if (event.key === "ArrowRight") showCycle(root, "newer");
+    else if (event.key === "r" || event.key === "R") open(true);
   });
 
   ensureUI();
