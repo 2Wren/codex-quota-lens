@@ -1449,7 +1449,10 @@ function backend(url, headers, opts) {
   }
   if (p === "/backend-api/wham/usage/plan_limit_history") {
     if (opts.noHistory || headers["chatgpt-account-id"] !== ACCOUNT_ID) {
-      return [400, { detail: "Unable to scope allowance history to the authenticated account" }];
+      const detail = opts.noHistory
+        ? `Unable to scope allowance history to ${EMAIL} ${ACCOUNT_ID} ${TOKEN}`
+        : "Unable to scope allowance history to the authenticated account";
+      return [400, { detail }];
     }
     return [200, S.history()];
   }
