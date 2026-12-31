@@ -8,8 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "../codex-quota-lens.user.js
 const context = vm.createContext({ window: {} });
 const end = source.indexOf("  const STYLE =");
 assert.ok(end > 0, "找不到样式常量前的计算与渲染代码");
-vm.runInContext(source.slice(0, end) + "globalThis.check = { modelName, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths };})();", context);
-const { modelName, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths } = context.check;
+vm.runInContext(source.slice(0, end) + "globalThis.check = { modelName, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, describe, describeError };})();", context);
+const { modelName, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, describe, describeError } = context.check;
 const model = (name, input, cached = 0, output = 0) => ({
   model: name, speed: "standard", credits: 0,
   uncached_text_input_tokens: input, cached_text_input_tokens: cached, text_output_tokens: output,
@@ -194,6 +194,7 @@ close(view.live, 1.05);
 assert.deepEqual(
   diagPaths([
     "/backend-api/wham/usage",
+    "/backend-api/wham/usage?user_email=preview@example.com&org_id=6f2d9c41-8b7e-4a35-9e10-c4a7b2d8e5f3&id_token=preview-access-token-0123456789abcdef&days=30",
     "/backend-api/pageConfigs/usage_limits",
     "/backend-api/conversations?limit=20",
     "/backend-api/messaging/rooms/6b10494ad01883e890e8904b845bc013/messages?limit=32",
@@ -201,10 +202,23 @@ assert.deepEqual(
   ]),
   [
     "/backend-api/wham/usage",
+    "/backend-api/wham/usage?user_email=<redacted>&org_id=<redacted>&id_token=<redacted>&days=30",
     "/backend-api/pageConfigs/usage_limits",
     "/backend-api/wham/items/<uuid>/<id>?limit=10",
   ],
 );
+const diagnosticError = describeError(new Error(
+  "403 Unable to scope account preview@example.com 6f2d9c41-8b7e-4a35-9e10-c4a7b2d8e5f3 preview-access-token-0123456789abcdef",
+));
+assert.doesNotMatch(diagnosticError, /preview@example\.com|6f2d9c41-8b7e-4a35-9e10-c4a7b2d8e5f3|preview-access-token-0123456789abcdef/);
+assert.match(diagnosticError, /403 Unable to scope account/);
+assert.match(describeError(new Error("No active workspace found")), /No active workspace found/);
+const diagnosticBody = JSON.stringify(describe({
+  "preview@example.com": "email",
+  "6f2d9c41-8b7e-4a35-9e10-c4a7b2d8e5f3": "account",
+  "preview-access-token-0123456789abcdef": "token",
+}));
+assert.doesNotMatch(diagnosticBody, /preview@example\.com|6f2d9c41-8b7e-4a35-9e10-c4a7b2d8e5f3|preview-access-token-0123456789abcdef/);
 
 const mkPeriod = (minutes, s, e, bp, complete, models = [["gpt-6.3-astra", bp]]) => ({
   window_minutes: minutes,
@@ -451,4 +465,4 @@ const mkPeriod = (minutes, s, e, bp, complete, models = [["gpt-6.3-astra", bp]])
   close(dsPrefix.shares[0], 1);
 }
 
-console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径脱敏、other 归一化与窗口边界。");
+console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径与错误脱敏、other 归一化与窗口边界。");

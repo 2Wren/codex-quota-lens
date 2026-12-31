@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.13
+// @version      1.14
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
 // @author       Wren
 // @match        https://chatgpt.com/*
@@ -21,7 +21,7 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.13";
+  const VERSION = "1.14";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
@@ -1710,7 +1710,7 @@
       Object.entries(value)
         .slice(0, 40)
         .forEach(([k, x]) => {
-          out[k] = describe(x, depth + 1, k, maxItems);
+          out[describeKey(k)] = describe(x, depth + 1, k, maxItems);
         });
       return out;
     }
@@ -1733,11 +1733,30 @@
     }
     return value;
   };
+  const describeKey = (key) => describe(String(key), 0, "key");
+
+  const describeError = (error) => {
+    const message = String(error?.message || error || "")
+      .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "<redacted:email>")
+      .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "<redacted:id>")
+      .replace(/\b[\w-]{24,}\b/g, (value) =>
+        /^[a-z]+(?:_[a-z]+)+$/.test(value) ? value : `<redacted:len=${value.length}>`,
+      );
+    return describe(message, 0, "error");
+  };
 
   const diagPaths = (list) =>
     asArray(list)
       .filter((p) => /wham|usage|limit/i.test(String(p || "").split("?")[0]))
-      .map((p) => String(p).replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, "<uuid>").replace(/\b[0-9a-f]{24,}\b/gi, "<id>"));
+      .map((p) =>
+        String(p)
+          .replace(/([?&](?:access_token|account(?:_email|_id)?|auth(?:_token)?|client_id|email|id_token|org(?:anization)?_id|password|phone|profile_user_id|session(?:_id)?|token|user(?:_email|_id)?|workspace_id)=)[^&]*/gi, "$1<redacted>")
+          .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "<redacted:email>")
+          .replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, "<uuid>")
+          .replace(/\b[\w-]{24,}\b/g, (value) =>
+            /^[a-z]+(?:_[a-z]+)+$/.test(value) ? value : "<id>",
+          ),
+      );
 
   const backendPaths = () =>
     [
@@ -1763,7 +1782,7 @@
       Object.entries(body)
         .slice(0, 40)
         .forEach(([k, x]) => {
-          out[k] = k === "data" ? [`…前 ${skipped} 项略（共 ${body.data.length} 项）`, ...tail] : describe(x, 1, k, maxItems);
+          out[describeKey(k)] = k === "data" ? [`…前 ${skipped} 项略（共 ${body.data.length} 项）`, ...tail] : describe(x, 1, k, maxItems);
         });
       return out;
     }
@@ -1801,12 +1820,14 @@
       try {
         return formatSample(path, await api(path));
       } catch (error) {
-        return { path, error: error.message };
+        return { path, error: describeError(error) };
       }
     };
     let samples = [];
     if (state?.data?.rawSamples) {
-      const reused = state.data.rawSamples.map((s) => (s.error ? { path: s.path, error: s.error } : formatSample(s.path, s.body)));
+      const reused = state.data.rawSamples.map((s) =>
+        s.error ? { path: s.path, error: describeError(s.error) } : formatSample(s.path, s.body),
+      );
       const extras = await Promise.all(extraProbes.map(probeFetch));
       samples = [...reused, ...extras];
     } else {
@@ -1825,7 +1846,7 @@
         try {
           samples.push(formatSample(path, await api(path)));
         } catch (error) {
-          samples.push({ path, error: error.message });
+          samples.push({ path, error: describeError(error) });
           if (path.includes(`days=${RANGE_DAYS}`)) queue.push("/backend-api/wham/usage/plan_limit_history?days=7");
         }
       }
