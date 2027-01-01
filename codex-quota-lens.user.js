@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.14
+// @version      1.15
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
 // @author       Wren
 // @match        https://chatgpt.com/*
@@ -21,7 +21,7 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.14";
+  const VERSION = "1.15";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
@@ -74,6 +74,7 @@
     subagent: "子代理",
     automation: "自动化",
     system: "系统",
+    guardian_review: "自动审查",
     unknown: "未分类",
   };
 
@@ -185,12 +186,6 @@
     cached: n(o.cached_text_input_tokens),
     output: n(o.text_output_tokens),
   });
-  const tokenTotal = (o = {}) => {
-    const t = n(o.text_total_tokens);
-    if (t > 0) return t;
-    const p = tokenParts(o);
-    return p.input + p.cached + p.output;
-  };
   const usdFor = (m) => {
     const p = priceFor(m.model, m.speed);
     if (!p) return null;
@@ -390,7 +385,7 @@
           const k = `${itemModel(m)}|${speedName(m.speed)}`;
           const c = credits.has(k) ? credits.get(k) : Math.max(0, n(m.credits));
           credits.delete(k);
-          return { model: itemModel(m), speed: speedName(m.speed), input: p.input, cached: p.cached, output: p.output, total: tokenTotal(m), credits: c, estimated: false, fallback: false };
+          return { model: itemModel(m), speed: speedName(m.speed), input: p.input, cached: p.cached, output: p.output, total: p.input + p.cached + p.output, credits: c, estimated: false, fallback: false };
         });
         credits.forEach((c, k) => {
           const [model, speed] = k.split("|");
@@ -452,7 +447,7 @@
         const breakdownRow = breakdownMap.get(key);
         const totals = totalsRow?.totals || totalsRow || {};
         const parts = tokenParts(totals);
-        const total = tokenTotal(totals);
+        const total = parts.input + parts.cached + parts.output;
         const absCredits = Math.max(0, n(totals.credits));
         const weight = dayWeight(breakdownRow);
         let weights = asArray(breakdownRow?.models)
@@ -1949,6 +1944,7 @@
   --r-control: 6px;
   --r-bar: 4px;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-num: ui-rounded, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --bg-panel-solid: #FCFCFD;
@@ -2092,7 +2088,7 @@
 
 .ql-hero { padding: var(--s-4); }
 .ql-top { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--s-1) var(--s-4); }
-.ql-num { font-size: 36px; font-weight: 600; line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.ql-num { font-family: var(--font-num); font-size: 36px; font-weight: 600; line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
 .ql-num small { margin-left: 2px; font-size: 16px; font-weight: 500; letter-spacing: 0; color: var(--text-2); }
 .ql-top-text { flex: 1 1 220px; min-width: 0; }
 .ql-lead { font-size: 13px; font-weight: 600; color: var(--text-1); }
@@ -2121,7 +2117,7 @@
 .ql-legend { display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-4); margin-top: var(--s-3); }
 .ql-has-marker + .ql-legend { margin-top: 28px; }
 .ql-key { display: flex; align-items: center; gap: var(--s-1); color: var(--text-2); font-size: 12px; }
-.ql-key b { color: var(--text-1); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ql-key b { color: var(--text-1); font-family: var(--font-num); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .ql-key-note { color: var(--text-3); font-size: 11px; }
 .ql-swatch { flex: none; width: 8px; height: 8px; border-radius: 2px; margin-right: 2px; }
 .ql-swatch-settled { background: var(--accent); }
@@ -2131,9 +2127,10 @@
 .ql-short {
   display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2) var(--s-3);
   margin-top: var(--s-3); padding-top: var(--s-3);
-  border-top: 1px solid var(--border); color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums;
+  border-top: 1px solid var(--border); color: var(--text-2); font-family: var(--font-num); font-size: 12px; font-variant-numeric: tabular-nums;
 }
 .ql-short b { color: var(--text-1); font-weight: 600; }
+.ql-short > span:first-child { font-family: var(--font-sans); }
 .ql-short .ql-mini { width: 104px; }
 .ql-mini { position: relative; display: block; height: 4px; overflow: hidden; border-radius: 2px; background: var(--bg-track); }
 .ql-mini i { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 2px; background: var(--text-1); }
@@ -2145,7 +2142,7 @@
 .ql-figure { padding: var(--s-3) var(--s-4); min-width: 0; }
 .ql-figure + .ql-figure { border-left: 1px solid var(--border); }
 .ql-figure b {
-  display: block; font-size: 18px; font-weight: 600; line-height: 1.25;
+  display: block; font-family: var(--font-num); font-size: 18px; font-weight: 600; line-height: 1.25;
   letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
 }
 .ql-figure span { display: block; margin-top: var(--s-1); color: var(--text-2); font-size: 11px; }

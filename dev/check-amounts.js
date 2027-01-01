@@ -232,6 +232,34 @@ const mkPeriod = (minutes, s, e, bp, complete, models = [["gpt-6.3-astra", bp]])
   ],
 });
 
+// text_total_tokens 与三类 Token 不一致或缺三类 Token 时，统一按三类 Token 之和计算，跨周期拆分不丢 Token
+{
+  const mismatchDay = buildPersonalDays([
+    { date: "2026-10-30", totals: { uncached_text_input_tokens: 1000, cached_text_input_tokens: 2000, text_output_tokens: 500, text_total_tokens: 4000, credits: 10 } },
+  ], [
+    { date: "2026-10-30", models: [{ model: "gpt-6.1-sol", speed: "standard", credits: 100 }] },
+  ]);
+  assert.equal(mismatchDay[0].total, 3500);
+  const owners = [
+    { start: Date.parse("2026-10-30T00:00:00Z"), end: Date.parse("2026-10-30T12:00:00Z"), until: Date.parse("2026-10-30T12:00:00Z"), current: false, settled: 0.1, days: [], later: 0 },
+    { start: Date.parse("2026-10-30T12:00:00Z"), end: Date.parse("2026-11-06T12:00:00Z"), until: Date.parse("2026-11-06T12:00:00Z"), current: true, live: 0.1, settled: 0, days: [], later: 0 },
+  ];
+  const mismatchHistory = { asOf: Date.parse("2026-11-01T00:00:00Z"), periods: [] };
+  assignDays(owners, mismatchDay, mismatchHistory, NaN, Date.parse("2026-11-02T00:00:00Z"));
+  assert.equal(owners.reduce((total, c) => total + c.days.reduce((sub, d) => sub + d.total, 0), 0), 3500);
+  const totalOnlyDay = buildPersonalDays([
+    { date: "2026-10-30", totals: { text_total_tokens: 5000, credits: 10 } },
+  ], [
+    { date: "2026-10-30", models: [{ model: "gpt-6.1-sol", speed: "standard", credits: 100 }] },
+  ]);
+  assert.equal(totalOnlyDay[0].total, 0);
+  assert.equal(totalOnlyDay[0].missingTokens, true);
+  const teamMismatch = buildTeamDays([
+    { date: "2026-10-30", models: [{ ...model("gpt-6.1-sol", 1000, 2000, 500), text_total_tokens: 4000 }] },
+  ], []);
+  assert.equal(teamMismatch[0].total, 3500);
+}
+
 // 缺失每周历史记录时（当前周期与中间周期均缺），按 5 小时窗口与 shortRatio 补出周期
 {
   const nowGap = Date.parse("2026-12-17T09:00:37.340Z");
