@@ -8,8 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "../codex-quota-lens.user.js
 const context = vm.createContext({ window: {} });
 const end = source.indexOf("  const STYLE =");
 assert.ok(end > 0, "找不到样式常量前的计算与渲染代码");
-vm.runInContext(source.slice(0, end) + "globalThis.check = { modelName, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, describe, describeError };})();", context);
-const { modelName, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, describe, describeError } = context.check;
+vm.runInContext(source.slice(0, end) + "globalThis.check = { modelName, trim, usedRatio, utcDayStart, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, formatSample, describe, describeError };})();", context);
+const { modelName, trim, usedRatio, utcDayStart, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, formatSample, describe, describeError } = context.check;
 const model = (name, input, cached = 0, output = 0) => ({
   model: name, speed: "standard", credits: 0,
   uncached_text_input_tokens: input, cached_text_input_tokens: cached, text_output_tokens: output,
@@ -493,4 +493,68 @@ const mkPeriod = (minutes, s, e, bp, complete, models = [["gpt-6.3-astra", bp]])
   close(dsPrefix.shares[0], 1);
 }
 
-console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径与错误脱敏、other 归一化与窗口边界。");
+// 实时用量超 100% 时不截断，图例、主数字、无障碍标签与 pending 一致；额度条宽度按总用量归一
+{
+  assert.equal(usedRatio({ used_percent: 105 }), 1.05);
+  assert.equal(usedRatio({ used_ratio: 1.2 }), 1.2);
+  assert.equal(usedRatio({ used_percent: 0 }), 0);
+  const now = Date.parse("2026-12-30T12:00:00Z");
+  const endMs = now + 4 * 86400000;
+  const weekly = { used_percent: 105, limit_window_seconds: 604800, reset_at: endMs / 1000 };
+  const range = { start: endMs - 604800000, end: endMs, known: true };
+  const cycles = buildCycles(null, weekly, range, now);
+  cycles.forEach((c) => { c.days = []; });
+  const overView = buildView({ mode: "personal", usage: {}, short: null, history: null, now, cycles, quota: NaN, minutes: 10080, shortRatio: NaN, days: [] }, 0);
+  close(overView.live, 1.05);
+  close(overView.livePercent, 105);
+  const hero = renderHero(overView);
+  assert.match(hero, /<div class="ql-num">105<small>%<\/small><\/div>/);
+  assert.match(hero, /本周额度已用 105\.0%/);
+  assert.match(hero, /剩余 <b>0\.0%<\/b>/);
+  assert.match(hero, /本周额度已用完/);
+  assert.match(hero, /width:100\.000%;background:var\(--accent\)/);
+  cycles[0].settled = 0.95;
+  cycles[0].hasSettled = true;
+  cycles[0].breakdowns = { model: [{ key: "gpt-6.1-sol", ratio: 0.95 }] };
+  const settledOverHero = renderHero(buildView({ mode: "personal", usage: {}, short: null, history: null, now, cycles, quota: NaN, minutes: 10080, shortRatio: NaN, days: [] }, 0));
+  assert.match(settledOverHero, /width:90\.476%/);
+  assert.match(settledOverHero, /width:9\.524%/);
+  assert.equal(trim(10, 0), "10");
+  assert.equal(trim(0, 0), "0");
+  assert.equal(trim(12.5, 1), "12.5");
+}
+
+// 非法日期字符串不参与分桶或渲染成 NaN/月日 NaN
+{
+  assert.equal(utcDayStart("2026-02-30"), NaN);
+  assert.equal(utcDayStart("2026-13-01"), NaN);
+  assert.equal(utcDayStart("invalid"), NaN);
+  assert.equal(utcDayStart("2024-02-29"), Date.parse("2024-02-29T00:00:00Z"));
+  const invalidDays = buildPersonalDays([
+    { date: "2026-02-30", totals: { uncached_text_input_tokens: 100, credits: 10 } },
+    { date: "2026-12-30", totals: { uncached_text_input_tokens: 200, credits: 20 } },
+  ], []);
+  assert.deepEqual(Array.from(invalidDays, (d) => d.key), ["2026-12-30"]);
+  const invalidTeam = buildTeamDays([
+    { date: "invalid", models: [model("gpt-6.1-sol", 100)] },
+    { date: "2026-12-30", models: [model("gpt-6.1-sol", 200)] },
+  ], []);
+  assert.deepEqual(Array.from(invalidTeam, (d) => d.key), ["2026-12-30"]);
+}
+
+// JWT、base64、报错内嵌长 token、sample.path query 参数与页面地址脱敏
+{
+  const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef";
+  const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ+/abcdefghijklmno=";
+  assert.doesNotMatch(JSON.stringify(describe({ token: jwt, other: jwt, b64 })), /eyJhbGci|ABCDEFGHIJKLMN/);
+  assert.match(describe(jwt), /redacted/);
+  assert.match(describe(`token: Bearer ${jwt}`), /<redacted:jwt>/);
+  const msg = describeError(new Error(`401 invalid bearer token: ${jwt} and key ${b64} for a@b.co`));
+  assert.doesNotMatch(msg, /eyJhbGci|ABCDEFGHIJKLMN|a@b\.co/);
+  assert.match(msg, /401 invalid bearer token/);
+  const sample = formatSample("/backend-api/wham/usage?access_token=secret-token-1234567890123456&user_email=a@b.co", { ok: true });
+  assert.doesNotMatch(sample.path, /secret-token|a@b\.co/);
+  assert.match(sample.path, /access_token=<redacted>&user_email=<redacted>/);
+}
+
+console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径与错误脱敏、other 归一化与窗口边界、超 100% 实时与日期/令牌边界。");

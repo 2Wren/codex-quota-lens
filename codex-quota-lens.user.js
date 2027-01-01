@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 额度透镜
 // @namespace    codex-quota-lens
-// @version      1.15
+// @version      1.16
 // @description  在 ChatGPT 用量页查看 Codex 周额度：实时与已结算用量、用量节奏、各模型与来源占比，以及折合 API 价格的估算。
 // @author       Wren
 // @match        https://chatgpt.com/*
@@ -21,7 +21,7 @@
   if (window.__codexQuotaLens) return;
   window.__codexQuotaLens = true;
 
-  const VERSION = "1.15";
+  const VERSION = "1.16";
   const TARGET_PATHS = ["/settings/usage", "/codex/cloud/settings/analytics"];
   const DAY_MS = 86400000;
   const WEEK_SECONDS = 604800;
@@ -96,7 +96,10 @@
   };
   const esc = (v) =>
     String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-  const trim = (v, d = 2) => n(v).toFixed(d).replace(/\.?0+$/, "");
+  const trim = (v, d = 2) => {
+    const s = n(v).toFixed(d);
+    return d > 0 ? s.replace(/\.?0+$/, "") : s;
+  };
 
   const TOKEN_UNITS = [
     { suffix: "B", size: 1e9, digits: 2 },
@@ -124,8 +127,11 @@
   const pad = (v) => String(v).padStart(2, "0");
   const utcDateKey = (ms) => new Date(ms).toISOString().slice(0, 10);
   const utcDayStart = (key) => {
-    const [y, m, d] = String(key || "").slice(0, 10).split("-").map(Number);
-    return y && m && d ? Date.UTC(y, m - 1, d) : NaN;
+    const s = String(key || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return NaN;
+    const [y, m, d] = s.split("-").map(Number);
+    const ms = Date.UTC(y, m - 1, d);
+    return new Date(ms).toISOString().slice(0, 10) === s ? ms : NaN;
   };
   // 官网的 ends_at 比 wham 的 reset_at 早几百毫秒，按分钟四舍五入，两边才显示成同一时刻
   const toMinute = (ms) => new Date(Math.round(n(ms) / 60000) * 60000);
@@ -291,14 +297,14 @@
   const usedRatio = (w) => {
     if (!w) return 0;
     const ratio = firstPositive(w.used_ratio, w.usedRatio);
-    if (ratio) return clamp01(ratio);
+    if (ratio) return Math.max(0, ratio);
     const percent = firstPositive(w.used_percent, w.usedPercent);
-    if (percent) return clamp01(percent / 100);
+    if (percent) return Math.max(0, percent / 100);
     const limit = firstPositive(w.limit);
     const used = firstPositive(w.used);
     const remaining = firstPositive(w.remaining);
-    if (limit && used) return clamp01(used / limit);
-    if (limit && remaining) return clamp01((limit - remaining) / limit);
+    if (limit && used) return Math.max(0, used / limit);
+    if (limit && remaining) return Math.max(0, (limit - remaining) / limit);
     return 0;
   };
 
@@ -370,7 +376,7 @@
     const byKey = (rows) => new Map(rows.map((r) => [String(r?.date || "").slice(0, 10), r]).filter(([key]) => key));
     const teamMap = byKey(list);
     const breakdownMap = byKey(breakdownList);
-    const keys = [...new Set([...teamMap.keys(), ...breakdownMap.keys()])].sort();
+    const keys = [...new Set([...teamMap.keys(), ...breakdownMap.keys()])].filter((key) => Number.isFinite(utcDayStart(key))).sort();
     return keys
       .map((key) => {
         const row = teamMap.get(key);
@@ -439,7 +445,7 @@
       new Map(list.map((r) => [String(r?.date || "").slice(0, 10), r]).filter(([key]) => key));
     const totalsMap = byKey(totalsList);
     const breakdownMap = byKey(breakdownList);
-    const keys = [...new Set([...totalsMap.keys(), ...breakdownMap.keys()])].sort();
+    const keys = [...new Set([...totalsMap.keys(), ...breakdownMap.keys()])].filter((key) => Number.isFinite(utcDayStart(key))).sort();
 
     return keys
       .map((key) => {
@@ -1305,6 +1311,8 @@
         </div>
       </section>`;
     }
+    // 超 100% 时按比例铺满额度条，避免末尾未结算段被裁掉
+    const barScale = v.live > 1 ? v.live : 1;
     let segments = "";
     if (v.hasSettled) {
       const groups = [...v.colorOf.keys()]
@@ -1314,13 +1322,13 @@
       const minor = sum(groups.filter((g) => g.quota < 0.004), (g) => g.quota);
       const scale = sum(groups, (g) => g.quota) > EPS ? v.settled / sum(groups, (g) => g.quota) : 1;
       segments = major
-        .map((g) => `<span class="ql-seg" title="${esc(g.name)} ${fmtPct(g.quota)}" style="width:${(g.quota * scale * 100).toFixed(3)}%;background:${g.color}"></span>`)
+        .map((g) => `<span class="ql-seg" title="${esc(g.name)} ${fmtPct(g.quota)}" style="width:${(g.quota * scale / barScale * 100).toFixed(3)}%;background:${g.color}"></span>`)
         .join("");
-      if (minor > EPS) segments += `<span class="ql-seg ql-seg-minor" title="其他 ${fmtPct(minor)}" style="width:${(minor * scale * 100).toFixed(3)}%"></span>`;
-      if (!groups.length && v.settled > EPS) segments = `<span class="ql-seg" style="width:${(v.settled * 100).toFixed(3)}%;background:var(--accent)"></span>`;
-      if (v.pending > 0.0005) segments += `<span class="ql-seg ql-seg-pending" title="尚未结算 ${fmtPct(v.pending)}" style="width:${(v.pending * 100).toFixed(3)}%"></span>`;
+      if (minor > EPS) segments += `<span class="ql-seg ql-seg-minor" title="其他 ${fmtPct(minor)}" style="width:${(minor * scale / barScale * 100).toFixed(3)}%"></span>`;
+      if (!groups.length && v.settled > EPS) segments = `<span class="ql-seg" style="width:${(v.settled / barScale * 100).toFixed(3)}%;background:var(--accent)"></span>`;
+      if (v.pending > 0.0005) segments += `<span class="ql-seg ql-seg-pending" title="尚未结算 ${fmtPct(v.pending)}" style="width:${(v.pending / barScale * 100).toFixed(3)}%"></span>`;
     } else {
-      segments = `<span class="ql-seg" style="width:${(v.live * 100).toFixed(3)}%;background:var(--accent)"></span>`;
+      segments = `<span class="ql-seg" style="width:${(v.live / barScale * 100).toFixed(3)}%;background:var(--accent)"></span>`;
     }
 
     const marker = Number.isFinite(v.elapsed)
@@ -1694,6 +1702,14 @@
     ${renderFooter()}`;
 
 
+  const redactText = (value) =>
+    String(value)
+      .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "<redacted:email>")
+      .replace(/eyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/g, "<redacted:jwt>")
+      .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "<redacted:id>")
+      .replace(/[A-Za-z0-9+/]{24,}={1,2}/g, "<redacted:b64>")
+      .replace(/\b[\w-]{24,}\b/g, (s) => (/^[a-z]+(?:_[a-z]+)+$/.test(s) ? s : `<redacted:len=${s.length}>`));
+
   const describe = (value, depth = 0, key = "", maxItems = 3) => {
     if (depth > 8) return "…";
     if (Array.isArray(value)) {
@@ -1720,38 +1736,34 @@
         }
       }
       // 长串多半是 ID；但全小写、用下划线连起来的单词是枚举值（比如 thread_source），留着
-      if (/@/.test(value) || (/^[\w-]{24,}$/.test(value) && !/^[a-z]+(_[a-z]+)+$/.test(value))) return masked;
+      if (/@/.test(value) || /^eyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?$/.test(value) || (/^[\w+/=-]{24,}$/.test(value) && !/^[a-z]+(_[a-z]+)+$/.test(value))) return masked;
       if (/email|name|user|account|org|workspace|id$|_id|token|phone|avatar|picture|session/i.test(key) && !/model|limit|window|units|speed/i.test(key)) {
         return masked;
       }
-      return value.length > 60 ? `${value.slice(0, 60)}…` : value;
+      const safe = redactText(value);
+      return safe.length > 60 ? `${safe.slice(0, 60)}…` : safe;
     }
     return value;
   };
   const describeKey = (key) => describe(String(key), 0, "key");
 
   const describeError = (error) => {
-    const message = String(error?.message || error || "")
-      .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "<redacted:email>")
-      .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "<redacted:id>")
-      .replace(/\b[\w-]{24,}\b/g, (value) =>
-        /^[a-z]+(?:_[a-z]+)+$/.test(value) ? value : `<redacted:len=${value.length}>`,
-      );
-    return describe(message, 0, "error");
+    return describe(redactText(error?.message || error || ""), 0, "error");
   };
+
+  const cleanDiagPath = (p) =>
+    String(p)
+      .replace(/([?&](?:access_token|account(?:_email|_id)?|auth(?:_token)?|client_id|email|id_token|org(?:anization)?_id|password|phone|profile_user_id|session(?:_id)?|token|user(?:_email|_id)?|workspace_id)=)[^&]*/gi, "$1<redacted>")
+      .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "<redacted:email>")
+      .replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, "<uuid>")
+      .replace(/\b[\w-]{24,}\b/g, (value) =>
+        /^[a-z]+(?:_[a-z]+)+$/.test(value) ? value : "<id>",
+      );
 
   const diagPaths = (list) =>
     asArray(list)
       .filter((p) => /wham|usage|limit/i.test(String(p || "").split("?")[0]))
-      .map((p) =>
-        String(p)
-          .replace(/([?&](?:access_token|account(?:_email|_id)?|auth(?:_token)?|client_id|email|id_token|org(?:anization)?_id|password|phone|profile_user_id|session(?:_id)?|token|user(?:_email|_id)?|workspace_id)=)[^&]*/gi, "$1<redacted>")
-          .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "<redacted:email>")
-          .replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, "<uuid>")
-          .replace(/\b[\w-]{24,}\b/g, (value) =>
-            /^[a-z]+(?:_[a-z]+)+$/.test(value) ? value : "<id>",
-          ),
-      );
+      .map(cleanDiagPath);
 
   const backendPaths = () =>
     [
@@ -1785,7 +1797,7 @@
   };
 
   const formatSample = (path, body) => {
-    const sample = { path, body: describeBody(body, /plan_limit|reset-credits/.test(path) ? 12 : 3) };
+    const sample = { path: cleanDiagPath(path), body: describeBody(body, /plan_limit|reset-credits/.test(path) ? 12 : 3) };
     // 历史里窗口很多，抽样会漏掉每周窗口，单独列出来
     if (path.includes("plan_limit_history")) {
       sample.periodCount = asArray(body?.periods).length;
@@ -1801,111 +1813,117 @@
     return sample;
   };
 
+  let diagLoading = false;
   async function exportDiagnostics(root) {
     const slot = root.querySelector(".ql-diag-slot");
-    if (!slot) return;
+    if (!slot || diagLoading) return;
+    diagLoading = true;
     slot.innerHTML = `<div class="ql-diag"><p class="ql-hint">正在收集…</p></div>`;
-    const paths = backendPaths();
-    await resolveAccountId();
-    const extraProbes = [
-      "/backend-api/wham/rate-limit-reset-credits",
-      "/backend-api/wham/rate-limit-reset-credits/history",
-    ];
-    const probeFetch = async (path) => {
-      try {
-        return formatSample(path, await api(path));
-      } catch (error) {
-        return { path, error: describeError(error) };
-      }
-    };
-    let samples = [];
-    if (state?.data?.rawSamples) {
-      const reused = state.data.rawSamples.map((s) =>
-        s.error ? { path: s.path, error: describeError(s.error) } : formatSample(s.path, s.body),
-      );
-      const extras = await Promise.all(extraProbes.map(probeFetch));
-      samples = [...reused, ...extras];
-    } else {
-      const rev = [...paths].reverse();
-      const probes = [
-        "/backend-api/wham/usage",
-        `/backend-api/wham/usage/plan_limit_history?days=${RANGE_DAYS}`,
-        ...extraProbes,
-        ...[/daily-token-usage-breakdown/, /daily-workspace-usage-counts/, /daily-workspace-user-token-usage-breakdown/]
-          .map((re) => rev.find((p) => re.test(p)))
-          .filter(Boolean),
+    try {
+      const paths = backendPaths();
+      await resolveAccountId();
+      const extraProbes = [
+        "/backend-api/wham/rate-limit-reset-credits",
+        "/backend-api/wham/rate-limit-reset-credits/history",
       ];
-      const queue = [...new Set(probes)];
-      for (let i = 0; i < queue.length; i += 1) {
-        const path = queue[i];
+      const probeFetch = async (path) => {
         try {
-          samples.push(formatSample(path, await api(path)));
+          return formatSample(path, await api(path));
         } catch (error) {
-          samples.push({ path, error: describeError(error) });
-          if (path.includes(`days=${RANGE_DAYS}`)) queue.push("/backend-api/wham/usage/plan_limit_history?days=7");
+          return { path: cleanDiagPath(path), error: describeError(error) };
+        }
+      };
+      let samples = [];
+      if (state?.data?.rawSamples) {
+        const reused = state.data.rawSamples.map((s) =>
+          s.error ? { path: cleanDiagPath(s.path), error: describeError(s.error) } : formatSample(s.path, s.body),
+        );
+        const extras = await Promise.all(extraProbes.map(probeFetch));
+        samples = [...reused, ...extras];
+      } else {
+        const rev = [...paths].reverse();
+        const probes = [
+          "/backend-api/wham/usage",
+          `/backend-api/wham/usage/plan_limit_history?days=${RANGE_DAYS}`,
+          ...extraProbes,
+          ...[/daily-token-usage-breakdown/, /daily-workspace-usage-counts/, /daily-workspace-user-token-usage-breakdown/]
+            .map((re) => rev.find((p) => re.test(p)))
+            .filter(Boolean),
+        ];
+        const queue = [...new Set(probes)];
+        for (let i = 0; i < queue.length; i += 1) {
+          const path = queue[i];
+          try {
+            samples.push(formatSample(path, await api(path)));
+          } catch (error) {
+            samples.push({ path: cleanDiagPath(path), error: describeError(error) });
+            if (path.includes(`days=${RANGE_DAYS}`)) queue.push("/backend-api/wham/usage/plan_limit_history?days=7");
+          }
         }
       }
-    }
-    const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
-    const round = (v, k = 1) => (Number.isFinite(v) ? Math.round(v * k) / k : null);
-    const small = (v) => (v > EPS && v < 0.01 ? Number(v.toPrecision(2)) : round(v, 100));
-    // 有绝对 credits 时换算成 credits，没有时（Team）就是每日明细里的相对值
-    const computed = state
-      ? (() => {
-          const { quota, cycles, days, mode, shortRatio } = state.data;
-          const scale = creditScale(days);
-          const amount = (u) => (Number.isFinite(scale) ? round(u * scale) : round(u, 100));
-          return {
-            mode,
-            unit: Number.isFinite(scale) ? "credits" : "relative",
-            per100: amount(quota),
-            // 用满一个 5 小时窗口合多少周额度（Plus、Team 是 0.15625）
-            shortRatio: round(shortRatio, 1e5),
-            cycles: cycles.map((c) => ({
-              start: iso(c.start),
-              end: iso(c.end),
-              settled: round(c.settled * 100, 100),
-              current: c.current,
-              cut: c.cut,
-              derived: Boolean(c.derived),
-              partial: Boolean(c.partial),
-              amount: amount(sum(c.days, unitsOf)),
-              days: c.days.map((d) => `${d.key}${d.shared ? ` ${d.splitBy} ${amount(unitsOf(d))}` : ""}`),
-            })),
-            // 日期、相对值、绝对 credits、Token 合计、各模型相对值
-            days: days.map((d) => {
-              const models = {};
-              d.models.forEach((m) => {
-                const k = m.speed === "standard" ? m.model : `${m.model}:${m.speed}`;
-                if (m.credits > EPS) models[k] = small(m.credits);
-              });
-              return [d.key, round(unitsOf(d), 100), round(d.absCredits, 10), d.total, models];
-            }),
-          };
-        })()
-      : null;
-    const report = JSON.stringify(
-      {
-        script: `Codex 额度透镜 ${VERSION}`,
-        page: location.pathname + location.search,
-        time: new Date().toISOString(),
-        account: accountId ? "已解析" : "未解析",
-        paths: diagPaths(paths),
-        computed,
-        samples,
-      },
-      null,
-      2,
-    );
-    slot.innerHTML = `
+      const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+      const round = (v, k = 1) => (Number.isFinite(v) ? Math.round(v * k) / k : null);
+      const small = (v) => (v > EPS && v < 0.01 ? Number(v.toPrecision(2)) : round(v, 100));
+      // 有绝对 credits 时换算成 credits，没有时（Team）就是每日明细里的相对值
+      const computed = state
+        ? (() => {
+            const { quota, cycles, days, mode, shortRatio } = state.data;
+            const scale = creditScale(days);
+            const amount = (u) => (Number.isFinite(scale) ? round(u * scale) : round(u, 100));
+            return {
+              mode,
+              unit: Number.isFinite(scale) ? "credits" : "relative",
+              per100: amount(quota),
+              // 用满一个 5 小时窗口合多少周额度（Plus、Team 是 0.15625）
+              shortRatio: round(shortRatio, 1e5),
+              cycles: cycles.map((c) => ({
+                start: iso(c.start),
+                end: iso(c.end),
+                settled: round(c.settled * 100, 100),
+                current: c.current,
+                cut: c.cut,
+                derived: Boolean(c.derived),
+                partial: Boolean(c.partial),
+                amount: amount(sum(c.days, unitsOf)),
+                days: c.days.map((d) => `${d.key}${d.shared ? ` ${d.splitBy} ${amount(unitsOf(d))}` : ""}`),
+              })),
+              // 日期、相对值、绝对 credits、Token 合计、各模型相对值
+              days: days.map((d) => {
+                const models = {};
+                d.models.forEach((m) => {
+                  const k = m.speed === "standard" ? m.model : `${m.model}:${m.speed}`;
+                  if (m.credits > EPS) models[k] = small(m.credits);
+                });
+                return [d.key, round(unitsOf(d), 100), round(d.absCredits, 10), d.total, models];
+              }),
+            };
+          })()
+        : null;
+      const report = JSON.stringify(
+        {
+          script: `Codex 额度透镜 ${VERSION}`,
+          page: location.pathname,
+          time: new Date().toISOString(),
+          account: accountId ? "已解析" : "未解析",
+          paths: diagPaths(paths),
+          computed,
+          samples,
+        },
+        null,
+        2,
+      );
+      slot.innerHTML = `
       <div class="ql-diag">
         <div class="ql-block-head"><h3>诊断信息</h3><button type="button" class="ql-btn" data-act="copy">${ICON.copy}<span>复制</span></button></div>
         <p class="ql-hint">个人信息已打码，可以直接发给开发者。</p>
         <textarea readonly></textarea>
       </div>`;
-    const textarea = slot.querySelector("textarea");
-    textarea.value = report;
-    slot.scrollIntoView({ block: "start", behavior: "smooth" });
+      const textarea = slot.querySelector("textarea");
+      textarea.value = report;
+      slot.scrollIntoView({ block: "start", behavior: "smooth" });
+    } finally {
+      diagLoading = false;
+    }
   }
 
   async function copyDiagnostics(root, button) {
@@ -2173,6 +2191,8 @@
   width: 100%; padding: var(--s-2); border-radius: var(--r-control); text-align: left; cursor: pointer;
   font-size: 13px; font-variant-numeric: tabular-nums; -webkit-appearance: none; appearance: none;
 }
+.ql-row .ql-cell { font-family: var(--font-num); }
+.ql-row .ql-name, .ql-row .ql-quota-label { font-family: var(--font-sans); }
 .ql-row[aria-expanded="true"] { background: var(--bg-subtle); }
 .ql-row-total { margin-top: var(--s-1); border-top: 1px solid var(--border); border-radius: 0; cursor: default; font-weight: 600; }
 .ql-dot { width: 8px; height: 8px; border-radius: 50%; }
@@ -2199,8 +2219,8 @@
 .ql-detail-label { margin-bottom: var(--s-1); color: var(--text-1); font-weight: 600; }
 .ql-parts { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-4); margin-bottom: var(--s-2); }
 .ql-parts span { display: block; font-size: 11px; color: var(--text-3); }
-.ql-parts b { display: block; color: var(--text-1); font-weight: 600; font-size: 12px; font-variant-numeric: tabular-nums; }
-.ql-calc { color: var(--text-1); font-variant-numeric: tabular-nums; }
+.ql-parts b { display: block; color: var(--text-1); font-family: var(--font-num); font-weight: 600; font-size: 12px; font-variant-numeric: tabular-nums; }
+.ql-calc { color: var(--text-1); font-family: var(--font-num); font-variant-numeric: tabular-nums; }
 
 .ql-folds { margin-top: var(--s-2); }
 .ql-fold { padding: 0 var(--s-4); border-top: 1px solid var(--border); }
@@ -2228,6 +2248,7 @@
 .ql-label small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11px; font-weight: 400; }
 .ql-val { text-align: right; font-weight: 600; color: var(--text-1); }
 .ql-extra { text-align: right; white-space: nowrap; color: var(--text-2); }
+.ql-val, .ql-extra { font-family: var(--font-num); }
 .ql-window-incomplete { display: block; font-size: 11px; color: var(--warn); }
 .ql-list-row.is-current .ql-label { color: var(--accent); }
 .ql-method { padding-left: var(--s-4); color: var(--text-2); font-size: 12px; line-height: 1.55; max-width: 48em; }
@@ -2352,7 +2373,10 @@
   };
 
   // 从按钮打开时回到当前周期；点「刷新」时停在正在看的那个周期
-  async function open(keep) {
+  let lastTrigger = null;
+  async function open(eventOrKeep) {
+    if (eventOrKeep && typeof eventOrKeep === "object") lastTrigger = eventOrKeep.currentTarget || lastTrigger;
+    const keep = eventOrKeep === true;
     syncTheme(getHost());
     const root = getPanel();
     if (!root || loading) return;
@@ -2385,13 +2409,19 @@
     } finally {
       loading = false;
       fitPanel();
+      if (!isRefresh) root.querySelector('[data-act="close"]')?.focus();
     }
   }
 
   const close = () => {
     const root = getPanel();
-    if (root) root.style.display = "none";
+    if (root) {
+      root.style.display = "none";
+      const trigger = lastTrigger || shadowLaunch();
+      trigger?.focus?.();
+    }
   };
+  const shadowLaunch = () => getHost()?.shadowRoot?.getElementById("cql-launch") || null;
 
   const showCycle = (root, act) => {
     if (!state) return;
@@ -2400,9 +2430,14 @@
     state.index = index;
     root.classList.add("ql-static");
     renderState(root);
-    const again = root.querySelector(`[data-act="${act}"]:not(:disabled)`) || root.querySelector(".ql-nav-btn:not(:disabled)");
-    again?.focus();
+    root.scrollTop = 0;
+    const active = getPanelShadowActive();
+    if (!active || active === document.body || active === document.documentElement || active === root) {
+      const again = root.querySelector(`[data-act="${act}"]:not(:disabled)`) || root.querySelector(".ql-nav-btn:not(:disabled)");
+      again?.focus();
+    }
   };
+  const getPanelShadowActive = () => getHost()?.shadowRoot?.activeElement || null;
 
   const onRootClick = (event) => {
     const root = event.currentTarget;
@@ -2494,12 +2529,13 @@
     const root = getPanel();
     if (!root || root.style.display !== "block") return;
     if (event.key === "Escape") {
+      event.preventDefault();
       close();
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
-    const target = event.composedPath?.()[0] || event.target;
-    if (target && /INPUT|TEXTAREA|SELECT/.test(target.tagName || "") || target?.isContentEditable) return;
+    const target = getPanelShadowActive() || event.composedPath?.()[0] || event.target;
+    if ((target && /INPUT|TEXTAREA|SELECT|SUMMARY/.test(target.tagName || "")) || target?.isContentEditable) return;
     if (event.key === "ArrowLeft") showCycle(root, "older");
     else if (event.key === "ArrowRight") showCycle(root, "newer");
     else if (event.key === "r" || event.key === "R") open(true);
