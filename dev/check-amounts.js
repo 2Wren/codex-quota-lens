@@ -8,8 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "../codex-quota-lens.user.js
 const context = vm.createContext({ window: {} });
 const end = source.indexOf("  const STYLE =");
 assert.ok(end > 0, "找不到样式常量前的计算与渲染代码");
-vm.runInContext(source.slice(0, end) + "globalThis.check = { modelName, trim, usedRatio, utcDayStart, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, formatSample, describe, describeError };})();", context);
-const { modelName, trim, usedRatio, utcDayStart, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, formatSample, describe, describeError } = context.check;
+vm.runInContext(source.slice(0, end) + "globalThis.check = { modelName, trim, usedRatio, utcDayStart, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, formatSample, describe, describeError, exportDiagnostics };})();", context);
+const { modelName, trim, usedRatio, utcDayStart, buildTeamDays, buildPersonalDays, parseHistory, shortToWeekly, activeShortsIn, dayShares, buildCycles, estimateQuota, assignDays, buildView, renderHero, renderFigures, renderModels, renderWindows, renderNotices, renderDays, modelDetail, diagPaths, formatSample, describe, describeError, exportDiagnostics } = context.check;
 const model = (name, input, cached = 0, output = 0) => ({
   model: name, speed: "standard", credits: 0,
   uncached_text_input_tokens: input, cached_text_input_tokens: cached, text_output_tokens: output,
@@ -508,7 +508,8 @@ const mkPeriod = (minutes, s, e, bp, complete, models = [["gpt-6.3-astra", bp]])
   close(overView.live, 1.05);
   close(overView.livePercent, 105);
   const hero = renderHero(overView);
-  assert.match(hero, /<div class="ql-num">105<small>%<\/small><\/div>/);
+  assert.match(hero, /<div class="ql-num">105\.0<small>%<\/small><\/div>/);
+  assert.match(renderHero({ ...overView, live: 0.0005, livePercent: 0.05 }), /<div class="ql-num">&lt;0\.1<small>%<\/small><\/div>/);
   assert.match(hero, /本周额度已用 105\.0%/);
   assert.match(hero, /剩余 <b>0\.0%<\/b>/);
   assert.match(hero, /本周额度已用完/);
@@ -557,4 +558,70 @@ const mkPeriod = (minutes, s, e, bp, complete, models = [["gpt-6.3-astra", bp]])
   assert.match(sample.path, /access_token=<redacted>&user_email=<redacted>/);
 }
 
-console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径与错误脱敏、other 归一化与窗口边界、超 100% 实时与日期/令牌边界。");
+async function checkDiagnosticExport() {
+  const privateModel = "user-12345678901234567890123456789";
+  const privateEmail = "private-person@example.test";
+  const privateThread = "b5b59db5-84fa-4c39-a79c-a13cb77b9864";
+  const models = [[privateModel, 50], [privateEmail, 20], ["gpt-6.3-astra", 10], ["other", 20]];
+  const historyBody = {
+    data_as_of: "2026-12-31T00:00:00Z",
+    periods: [10080, 300].map((minutes) => ({
+      window_minutes: minutes,
+      starts_at: "2026-12-30T06:53:31.240000Z",
+      ends_at: "2027-01-06T06:53:31.240000Z",
+      used_basis_points: 100,
+      accounting_complete: true,
+      breakdowns: [{ dimension: "model", rows: models.map(([key, basisPoints]) => ({ key, basis_points: basisPoints })) }],
+    })),
+  };
+  const sample = formatSample("/backend-api/wham/usage/plan_limit_history?days=30", historyBody);
+  for (const summary of [sample.weekly, sample.short]) {
+    assert.doesNotMatch(JSON.stringify(summary), /user-12345678901234567890123456789|private-person@example\.test/);
+    assert.equal(summary[0][0], historyBody.periods[0].starts_at);
+    assert.equal(summary[0][1], historyBody.periods[0].ends_at);
+    assert.equal(summary[0][4]["gpt-6.3-astra"], 10);
+    assert.equal(summary[0][4].unknown, 20);
+  }
+  const invalidDates = formatSample("/backend-api/wham/usage/plan_limit_history?days=30", {
+    periods: historyBody.periods.map((period) => ({ ...period, starts_at: privateModel, ends_at: privateEmail })),
+  });
+  assert.doesNotMatch(JSON.stringify(invalidDates), /user-12345678901234567890123456789|private-person@example\.test/);
+
+  const diagnosticDays = buildPersonalDays([{ date: "2026-12-30", totals: { credits: 100, uncached_text_input_tokens: 100 } }], [{
+    date: "2026-12-30",
+    models: models.map(([modelName, credits]) => ({ model: modelName, credits, speed: "standard" })),
+  }]);
+  context.state = { data: {
+    quota: 100, mode: "personal", shortRatio: 0.15625, days: diagnosticDays,
+    cycles: [{ start: Date.parse("2026-12-30T06:53:31Z"), end: Date.parse("2027-01-06T06:53:31Z"),
+      settled: 0.1, current: true, cut: false, days: diagnosticDays }],
+    rawSamples: [{ path: "/backend-api/wham/usage/plan_limit_history?days=30", body: historyBody }],
+  } };
+  context.location = { pathname: `/c/${privateThread}`, origin: "https://chatgpt.com", href: `https://chatgpt.com/c/${privateThread}` };
+  context.performance = { getEntriesByType: () => [] };
+  context.URL = URL;
+  context.fetch = async (requestPath) => {
+    const body = requestPath === "/api/auth/session" ? { accessToken: "test-access-token" }
+      : requestPath === "/backend-api/wham/accounts/check" ? { default_account_id: "test-account-id" } : {};
+    return { ok: true, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  const textarea = { value: "" };
+  const slot = { innerHTML: "", querySelector: () => textarea, scrollIntoView: () => {} };
+  await exportDiagnostics({ querySelector: () => slot });
+  const report = JSON.parse(textarea.value);
+  assert.doesNotMatch(textarea.value, /user-12345678901234567890123456789|private-person@example\.test|b5b59db5-84fa-4c39-a79c-a13cb77b9864|test-access-token|test-account-id/);
+  assert.equal(report.page, "/c/<uuid>");
+  assert.equal(report.computed.days[0][0], "2026-12-30");
+  assert.equal(report.computed.days[0][4]["gpt-6.3-astra"], 10);
+  assert.equal(report.computed.days[0][4].unknown, 20);
+  assert.match(JSON.stringify(report.computed.days[0][4]), /redacted/);
+  assert.equal(report.computed.cycles[0].start, "2026-12-30T06:53:31.000Z");
+  assert.equal(report.computed.cycles[0].end, "2027-01-06T06:53:31.000Z");
+}
+
+checkDiagnosticExport().then(() => {
+  console.log("通过：金额与 Token 拆分守恒、真实结算金额、新模型、全结算、未结算、缺历史、未知价格、缺 Token、数据完整性提示、超上限回退、缺失每周记录补全、空用量与零用量区分、诊断路径与错误脱敏、other 归一化与窗口边界、超 100% 实时与日期/令牌边界、历史模型摘要与完整诊断导出脱敏。");
+}).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
